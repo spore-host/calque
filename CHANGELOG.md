@@ -9,6 +9,17 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Security
+
+- **Go 1.26.12 and `golang.org/x/net` v0.64.0** (#247), which fix
+  GO-2026-7049, GO-2026-7051 and GO-2026-7052 in `net/http`,
+  `net/http/httputil` and `x/net`. govulncheck found them reachable from
+  `cmd/warmd`'s spot-interruption poll. CI and the release workflow pinned
+  Go 1.26.11. The x/net bump moves `golang.org/x/crypto` to v0.60.0, which
+  splits out `openpgp`, so `go mod tidy` adds
+  `golang.org/x/crypto/openpgp v0.1.0-deprecated` for spawn's plugin
+  signature checks (`spawn/pkg/plugin`). lagotto carries the same module.
+
 ## [0.7.0] - 2026-11-20
 
 ### Added
