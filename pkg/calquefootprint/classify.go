@@ -96,6 +96,14 @@ func (f *Footprint) UnmarshalJSON(b []byte) error {
 // Classify judges a Snapshot as of now: each resource's ownership, class,
 // dependencies and Deletable verdict. grace <= 0 means Grace.
 //
+// footprint.Deletable never passes a resource classed active: its reason is
+// "in use", which Classify follows with why ("in use (active: 1 live
+// worker(s))"). Teardown refuses such a resource as planned, without reading
+// it again, and leaves everything it depends on. Nothing calque classes
+// active is held only by what the same teardown deletes first: each class
+// comes from something live (an instance, messages, an ENI, the grace) or
+// from what a listing could not show.
+//
 // Ownership is tagged when spore-host:managed-by=calque, foreign when it
 // names another tool, and legacy-name otherwise (the name, or a calque:* tag,
 // matched a resource calque made before calque#227). Classes:
@@ -242,6 +250,11 @@ func (c *classifier) add(out *[]footprint.Resource, r footprint.Resource, d Deta
 		r.Ownership = ownership(r.Tags)
 	}
 	r.Deletable, r.Reason = footprint.Deletable(r, Tool, Patterns())
+	if !r.Deletable && r.Reason == footprint.ReasonInUse && d.Why != "" {
+		// Say why it is in use. footprint.Execute reports this reason for a
+		// step it refuses as planned, since it starts with the guard's.
+		r.Reason += " (" + string(r.Class) + ": " + d.Why + ")"
+	}
 	*out = append(*out, r)
 	c.details[r.ARN] = d
 }

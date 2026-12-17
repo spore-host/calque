@@ -325,8 +325,9 @@ And a **class**:
   older than 24 h.
 
 `deletable` is the shared delete guard's verdict on ownership, name and
-class. An `active` resource passes it; teardown still leaves it, because
-its re-check just before the delete finds it in use.
+class. It is `false` for an `active` resource, with the reason `in use`
+followed by why (`in use (active: 1 live worker(s))`): what is in use is
+never deleted, and neither is anything it depends on.
 
 ## `calque teardown --plan <file|-> [flags]` — destructive with `--mode reap`
 
@@ -344,10 +345,18 @@ credentials belong to.
 | `-o` | `table` | `table` or `json` (the executor's result). |
 
 Dependents go first: a queue before its grant, a grant and an instance
-profile before their role. Just before each delete the resource is read
-again: one whose tags changed (`spore-host:role=service`, another
-`managed-by`) is refused, and one in use by then (`in-use` in the output)
-is left, along with everything it depends on. Deleting a role removes it
+profile before their role. What the plan classes `active` is `refused`
+without being read again, and everything it depends on is `skipped`. A plan
+is a snapshot, so something it classed `active` is refused even after it
+has gone idle: run `calque footprint` again for a fresh plan. Just before
+each delete every other resource is read again: one whose tags changed
+(`spore-host:role=service`, another `managed-by`) or that is in use by then
+is `refused`, with the reason, and is left along with everything it
+depends on. A re-check that cannot read what may be using a resource (a
+region where `ec2:DescribeInstances` is denied, say) leaves it too, but
+the row reads `failed`, with the error, and teardown exits non-zero.
+Resources kept for good (user data, not calque's, legacy names) read
+`kept`. Deleting a role removes it
 from its instance profiles, deletes the profiles calque owns, deletes its
 inline policies, detaches its managed policies, and deletes the role.
 Managed policies (spawn's `spored-*`, AWS's) are only ever detached, never
@@ -358,7 +367,9 @@ snapshots are never deleted.
 Reap needs calque's teardown lease (`libs/lifecycle`), which a backstop
 claims once calque has been idle in the account for 24 h; it stops this
 teardown racing someone else's calque run in a shared account. Without
-it, reap refuses.
+it, reap refuses. A reap that removes everything deletable finishes the
+lease. One that leaves anything `refused`, `skipped`, `failed` or cut
+short releases it instead, and the 24 h grace starts over.
 
 ## After a command: the last mile
 

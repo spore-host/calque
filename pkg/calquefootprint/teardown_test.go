@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
@@ -116,12 +118,15 @@ func execute(t *testing.T, a *awstest.Account, fp *Footprint, c Clients, mode fo
 	}
 	d := NewDeleter(c, DeleterOptions{Regions: []string{"us-east-1", "us-west-2"}, Now: func() time.Time { return now }})
 	res, err := footprint.Execute(context.Background(), plan, mode, d, lease)
+	// What is in use is refused, not failed: nothing here may fail.
 	for _, act := range res.Actions {
-		if act.Outcome == footprint.OutcomeFailed && !errors.Is(act.Err, ErrActive) {
+		if act.Outcome == footprint.OutcomeFailed {
 			t.Errorf("%s %s failed: %v", act.Type, act.Name, act.Err)
 		}
 	}
-	_ = err // joins the ErrActive refusals, checked per action above
+	if err != nil {
+		t.Errorf("Execute: %v", err)
+	}
 	return res
 }
 
@@ -138,9 +143,9 @@ func outcome(t *testing.T, res *footprint.Result, typ, name string) footprint.Ac
 
 func TestInventoryFromAccount(t *testing.T) {
 	fp, _ := inventory(t, seed())
-	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/busy")), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/busy")), footprint.ClassActive, false)
 	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassLitter, true)
-	wantClass(t, find(t, fp, TypeRole, PoolWorkerRole), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeRole, PoolWorkerRole), footprint.ClassActive, false)
 	wantClass(t, find(t, fp, TypeRole, FleetWorkerRole), footprint.ClassLitter, true)
 	wantClass(t, find(t, fp, TypeRole, realRun), footprint.ClassLitter, true)
 	wantClass(t, find(t, fp, TypeImage, "ami-0123"), footprint.ClassUserData, false)
@@ -188,9 +193,18 @@ func TestReportModeDeletesNothing(t *testing.T) {
 	if got := outcome(t, res, TypeRole, realRun).Outcome; got != footprint.OutcomeWouldDelete {
 		t.Errorf("real-run role: %s", got)
 	}
+	// In use as planned: refused unread, with the footprint's why, and so
+	// is what it depends on.
 	busy := outcome(t, res, TypeQueue, PoolQueueName("org/busy"))
-	if busy.Outcome != footprint.OutcomeFailed || !errors.Is(busy.Err, ErrActive) {
-		t.Errorf("busy queue: %s %v", busy.Outcome, busy.Err)
+	if busy.Outcome != footprint.OutcomeRefused || busy.Reason != "in use (active: 1 live worker(s))" || busy.Err != nil {
+		t.Errorf("busy queue: %s %q %v", busy.Outcome, busy.Reason, busy.Err)
+	}
+	for _, typ := range []string{TypeInstance, TypeInstanceProfile, TypeRole} {
+		for _, a := range res.Actions {
+			if a.Type == typ && (a.Name == "i-0b05" || a.Name == PoolWorkerRole) && a.Outcome == footprint.OutcomeWouldDelete {
+				t.Errorf("%s %s, in use, would be deleted", typ, a.Name)
+			}
+		}
 	}
 }
 
@@ -245,8 +259,15 @@ func TestReapInDependencyOrder(t *testing.T) {
 	if got, want := a.InlinePolicies(PoolWorkerRole), []string{busyGrant, "spawn-scoped-policy", "spored-baseline-policy"}; !slices.Equal(got, want) {
 		t.Errorf("calque-pool-worker keeps %v, want %v", got, want)
 	}
-	if got := outcome(t, res, TypeRolePolicy, busyGrant); got.Outcome != footprint.OutcomeSkipped && !errors.Is(got.Err, ErrActive) {
+	if got := outcome(t, res, TypeRolePolicy, busyGrant); got.Outcome != footprint.OutcomeSkipped && got.Outcome != footprint.OutcomeRefused {
 		t.Errorf("busy grant: %s", got.Outcome)
+	}
+	for _, typ := range []string{TypeQueue, TypeRole, TypeInstanceProfile, TypeInstance} {
+		for _, a := range res.Actions {
+			if a.Type == typ && (a.Name == PoolQueueName("org/busy") || a.Name == PoolWorkerRole || a.Name == "i-0b05") && a.Outcome != footprint.OutcomeRefused && a.Outcome != footprint.OutcomeSkipped {
+				t.Errorf("%s %s, in use or held by what is: %s, want refused or skipped", typ, a.Name, a.Outcome)
+			}
+		}
 	}
 
 	// The legacy and service roles, and their profiles, are kept by the
@@ -294,9 +315,12 @@ func TestReapRechecksLiveState(t *testing.T) {
 	a.SetRoleTags(realRun, svc)
 	res := execute(t, a, fp, c, footprint.ModeReap)
 
+	// The re-check's refusal (ErrActive in a RefusalError) is a refusal,
+	// with the deleter's reason, not a failure (libs#99).
 	q := outcome(t, res, TypeQueue, PoolQueueName("org/idle"))
-	if !errors.Is(q.Err, ErrActive) || !a.HasQueue("us-east-1", PoolQueueName("org/idle")) {
-		t.Errorf("busy-again queue: %s %v", q.Outcome, q.Err)
+	if q.Outcome != footprint.OutcomeRefused || q.Reason != "at the re-check: in use: 5 message(s) queued or in flight" || q.Err != nil ||
+		!a.HasQueue("us-east-1", PoolQueueName("org/idle")) {
+		t.Errorf("busy-again queue: %s %q %v", q.Outcome, q.Reason, q.Err)
 	}
 	g := outcome(t, res, TypeRolePolicy, QueueGrantPolicyName(a.QueueARN("us-east-1", PoolQueueName("org/idle"))))
 	if g.Outcome != footprint.OutcomeSkipped {
@@ -305,5 +329,110 @@ func TestReapRechecksLiveState(t *testing.T) {
 	r := outcome(t, res, TypeRole, realRun)
 	if r.Outcome != footprint.OutcomeRefused || !a.HasRole(realRun) {
 		t.Errorf("re-tagged role=service: %s (%s)", r.Outcome, r.Reason)
+	}
+}
+
+// The re-check refuses what it finds in use with a *footprint.RefusalError
+// that wraps ErrActive, its reason starting "in use: " (libs#99).
+func TestRecheckRefusalIsARefusalError(t *testing.T) {
+	a := seed()
+	fp, c := inventory(t, a)
+	d := NewDeleter(c, DeleterOptions{Regions: []string{"us-east-1", "us-west-2"}, Now: func() time.Time { return now }})
+	for _, r := range []footprint.Resource{
+		find(t, fp, TypeQueue, PoolQueueName("org/busy")),
+		find(t, fp, TypeRole, PoolWorkerRole),
+		find(t, fp, TypeInstanceProfile, PoolWorkerRole),
+		find(t, fp, TypeObject, "fleet/r2/manifest.json"),
+	} {
+		_, err := d.Describe(context.Background(), r)
+		var re *footprint.RefusalError
+		if !errors.As(err, &re) || !errors.Is(err, ErrActive) || !strings.HasPrefix(re.Reason, footprint.ReasonInUse+": ") {
+			t.Errorf("%s %s: re-check returned %v; want a RefusalError wrapping ErrActive, reason %q...", r.Type, r.Name, err, footprint.ReasonInUse+": ")
+		}
+	}
+}
+
+// deniedEC2 refuses DescribeInstances, as EC2 does in a region an SCP denies.
+type deniedEC2 struct{ EC2API }
+
+func (deniedEC2) DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+	return nil, &awstest.APIError{Code: "UnauthorizedOperation", Message: "not authorized to perform: ec2:DescribeInstances"}
+}
+
+// A re-check that cannot read whether an instance uses a role or profile
+// fails the step (and the teardown), rather than refusing it as in use: a
+// denied region must not pass for one where calque is busy (as spawn#1735).
+// Nothing is deleted either way.
+func TestRecheckThatCannotReadFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		regions []string
+		want    string
+	}{
+		{"denied region", []string{"us-east-1", "us-west-2"}, "could not check us-west-2 for instances using it"},
+		{"no regions", nil, "no regions to check"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := seed()
+			fp, c := inventory(t, a)
+			ec2For := c.EC2
+			c.EC2 = func(region string) (EC2API, error) {
+				api, err := ec2For(region)
+				if region == "us-west-2" {
+					return deniedEC2{api}, err
+				}
+				return api, err
+			}
+			plan, err := footprint.NewPlan(Tool, Patterns(), fp.Report.Resources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := NewDeleter(c, DeleterOptions{Regions: tc.regions, Now: func() time.Time { return now }})
+			res, err := footprint.Execute(context.Background(), plan, footprint.ModeReap, d, localLease(t))
+			if err == nil {
+				t.Error("Execute reported no failure")
+			}
+			prof := outcome(t, res, TypeInstanceProfile, realRun)
+			if prof.Outcome != footprint.OutcomeFailed || errors.Is(prof.Err, ErrActive) || prof.Err == nil || !strings.Contains(prof.Err.Error(), tc.want) {
+				t.Errorf("unused profile: %s %q %v; want failed, %q, not ErrActive", prof.Outcome, prof.Reason, prof.Err, tc.want)
+			}
+			if got := outcome(t, res, TypeRole, realRun).Outcome; got != footprint.OutcomeSkipped {
+				t.Errorf("its role: %s, want skipped", got)
+			}
+			if !a.HasRole(realRun) || !a.HasProfile(realRun) || !a.HasRole(FleetWorkerRole) {
+				t.Error("a role or profile was deleted though its re-check could not read")
+			}
+			// Everything else idle still goes.
+			if a.HasQueue("us-east-1", PoolQueueName("org/idle")) || a.HasGroup("us-east-1", "sg-0bbb") || a.HasObject("b", "runs/r1/artifacts/warmd") {
+				t.Error("idle litter whose re-check could read was not deleted")
+			}
+		})
+	}
+}
+
+// A plan is a snapshot. What it classed active is refused as planned, unread,
+// even once it has gone idle; a fresh footprint then classes it litter, and
+// teardown deletes it.
+func TestStalePlanKeepsWhatItClassedActive(t *testing.T) {
+	a := seed()
+	idle := PoolQueueName("org/idle")
+	a.SetQueueBacklog("us-east-1", idle, 5)
+	stale, c := inventory(t, a)
+	wantClass(t, find(t, stale, TypeQueue, idle), footprint.ClassActive, false)
+	a.SetQueueBacklog("us-east-1", idle, 0) // drained after the plan
+
+	res := execute(t, a, stale, c, footprint.ModeReap)
+	if q := outcome(t, res, TypeQueue, idle); q.Outcome != footprint.OutcomeRefused || !strings.HasPrefix(q.Reason, footprint.ReasonInUse) {
+		t.Errorf("queue the plan classed active: %s %q; want refused, in use", q.Outcome, q.Reason)
+	}
+	if !a.HasQueue("us-east-1", idle) {
+		t.Fatal("the stale plan deleted a queue it classed active")
+	}
+
+	fresh, _ := inventory(t, a)
+	wantClass(t, find(t, fresh, TypeQueue, idle), footprint.ClassLitter, true)
+	res = execute(t, a, fresh, c, footprint.ModeReap)
+	if got := outcome(t, res, TypeQueue, idle).Outcome; got != footprint.OutcomeDeleted || a.HasQueue("us-east-1", idle) {
+		t.Errorf("idle queue on a fresh plan: %s", got)
 	}
 }

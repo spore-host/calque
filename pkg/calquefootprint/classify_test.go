@@ -103,18 +103,28 @@ func wantClass(t *testing.T, r footprint.Resource, class footprint.Class, deleta
 	if r.Class != class || r.Deletable != deletable {
 		t.Errorf("%s %s: class %s deletable %v (%s); want %s deletable %v", r.Type, r.Name, r.Class, r.Deletable, r.Reason, class, deletable)
 	}
+	// What calque owns and finds in use, the guard refuses as in use, and
+	// the reason says why (libs#99).
+	if r.Class == footprint.ClassActive && r.Ownership == footprint.OwnershipTagged {
+		if r.Deletable || !strings.HasPrefix(r.Reason, footprint.ReasonInUse+" (active: ") {
+			t.Errorf("%s %s: active, deletable %v, reason %q; want not deletable, %q followed by why", r.Type, r.Name, r.Deletable, r.Reason, footprint.ReasonInUse)
+		}
+	}
 }
 
 func TestClassifyActivePool(t *testing.T) {
 	s := fixture()
 	fp := Classify(s, now, 0)
 	busy := find(t, fp, TypeQueue, PoolQueueName("org/busy"))
-	wantClass(t, busy, footprint.ClassActive, true)
+	wantClass(t, busy, footprint.ClassActive, false)
+	if want := "in use (active: 1 live worker(s))"; busy.Reason != want {
+		t.Errorf("busy queue reason %q, want %q", busy.Reason, want)
+	}
 	if d := fp.Details[busy.ARN]; d.Queue == nil || !reflect.DeepEqual(d.Queue.Workers, []string{"i-0b05"}) {
 		t.Errorf("busy queue detail = %+v, want worker i-0b05", fp.Details[busy.ARN].Queue)
 	}
 	grant := find(t, fp, TypeRolePolicy, QueueGrantPolicyName(busy.ARN))
-	wantClass(t, grant, footprint.ClassActive, true)
+	wantClass(t, grant, footprint.ClassActive, false)
 	if !reflect.DeepEqual(grant.DependsOn, []string{roleARN(PoolWorkerRole)}) {
 		t.Errorf("grant depends on %v, want its role", grant.DependsOn)
 	}
@@ -136,18 +146,18 @@ func TestClassifyMessagesKeepQueueActive(t *testing.T) {
 	s := fixture()
 	s.Queues[1].Visible = 3
 	fp := Classify(s, now, 0)
-	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassActive, false)
 }
 
 func TestClassifyRoleUsedByLiveInstance(t *testing.T) {
 	fp := Classify(fixture(), now, 0)
 	role := find(t, fp, TypeRole, PoolWorkerRole)
-	wantClass(t, role, footprint.ClassActive, true)
+	wantClass(t, role, footprint.ClassActive, false)
 	if got := fp.Details[role.ARN].UsedBy; !reflect.DeepEqual(got, []string{"i-0b05"}) {
 		t.Errorf("used by %v", got)
 	}
-	wantClass(t, find(t, fp, TypeInstanceProfile, PoolWorkerRole), footprint.ClassActive, true)
-	wantClass(t, find(t, fp, TypeInstance, "i-0b05"), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeInstanceProfile, PoolWorkerRole), footprint.ClassActive, false)
+	wantClass(t, find(t, fp, TypeInstance, "i-0b05"), footprint.ClassActive, false)
 	// The unused real-run role is litter, and its profile goes before it.
 	rr := RealRunRolePrefix + "0123456789abcdef"
 	wantClass(t, find(t, fp, TypeRole, rr), footprint.ClassLitter, true)
@@ -163,8 +173,8 @@ func TestClassifyRolesNeedEveryRegion(t *testing.T) {
 	s.AllRegions = false
 	fp := Classify(s, now, 0)
 	rr := RealRunRolePrefix + "0123456789abcdef"
-	wantClass(t, find(t, fp, TypeRole, rr), footprint.ClassActive, true)
-	wantClass(t, find(t, fp, TypeInstanceProfile, rr), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeRole, rr), footprint.ClassActive, false)
+	wantClass(t, find(t, fp, TypeInstanceProfile, rr), footprint.ClassActive, false)
 	if idle, why := fp.Idle(); idle || why == "" {
 		t.Errorf("Idle() = %v %q with one region listed", idle, why)
 	}
@@ -175,8 +185,8 @@ func TestClassifyFailedListingIsActive(t *testing.T) {
 	s.Instances = nil
 	s.Incomplete["ec2:us-east-1"] = true
 	fp := Classify(s, now, 0)
-	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassActive, true)
-	wantClass(t, find(t, fp, TypeRole, RealRunRolePrefix+"0123456789abcdef"), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassActive, false)
+	wantClass(t, find(t, fp, TypeRole, RealRunRolePrefix+"0123456789abcdef"), footprint.ClassActive, false)
 	if !strings.Contains(strings.Join(fp.Report.Warnings, "\n"), "ec2:us-east-1") {
 		t.Errorf("warnings %v do not name the failed listing", fp.Report.Warnings)
 	}
@@ -193,7 +203,7 @@ func TestClassifySecurityGroups(t *testing.T) {
 			without = r
 		}
 	}
-	wantClass(t, withENI, footprint.ClassActive, true)
+	wantClass(t, withENI, footprint.ClassActive, false)
 	if got := fp.Details[withENI.ARN].ENIs; !reflect.DeepEqual(got, []string{"eni-1"}) {
 		t.Errorf("ENIs %v", got)
 	}
@@ -215,7 +225,7 @@ func TestClassifyObjects(t *testing.T) {
 	wantClass(t, find(t, fp, TypeObject, "runs/r1/artifacts/warmd"), footprint.ClassLitter, true)
 	wantClass(t, find(t, fp, TypeObject, "runs/r1/results/0000000001.json"), footprint.ClassUserData, false)
 	wantClass(t, find(t, fp, TypeObject, "runs/r1/summary.json"), footprint.ClassUserData, false)
-	wantClass(t, find(t, fp, TypeObject, "fleet/r2/manifest.json"), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeObject, "fleet/r2/manifest.json"), footprint.ClassActive, false)
 }
 
 func TestClassifyGrace(t *testing.T) {
@@ -223,7 +233,7 @@ func TestClassifyGrace(t *testing.T) {
 	s.Queues[1].Tags = calqueTags("pool:org/idle")
 	s.Queues[1].Tags[tags.Created] = tags.FormatCreated(now.Add(-time.Hour))
 	fp := Classify(s, now, 0)
-	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassActive, true)
+	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassActive, false)
 }
 
 func TestClassifyLegacyNameNotDeletable(t *testing.T) {

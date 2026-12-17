@@ -122,6 +122,11 @@ func TestFootprintTable(t *testing.T) {
 			t.Errorf("table lacks %q:\n%s", want, out.String())
 		}
 	}
+	// In one region, the roles are in use, and their detail already says
+	// why: the guard's "in use" is not repeated as a reason to keep them.
+	if strings.Contains(out.String(), "kept: in use") {
+		t.Errorf("table repeats the in-use reason:\n%s", out.String())
+	}
 }
 
 type teardownRun struct {
@@ -210,17 +215,7 @@ func TestTeardownReapWithoutLeaseWhenTold(t *testing.T) {
 
 func TestTeardownReapWithLease(t *testing.T) {
 	tr := newTeardownRun()
-	// calque has been idle in the account for 25 h.
-	lc, err := lifecycle.New(lifecycle.Options{
-		DynamoDB: func(string) (lifecycle.API, error) { return tr.dynamo, nil }, ControlRegion: "us-east-1",
-		Now: func() time.Time { return fpNow.Add(-25 * time.Hour) },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := lc.Observe(context.Background(), tags.ToolCalque, lifecycle.ScopeGlobal, false); err != nil {
-		t.Fatal(err)
-	}
+	lc := tr.idleFor25h(t)
 	if err := tr.run(t, footprintJSON(t, tr.acct), "--mode", "reap", "--yes"); err != nil {
 		t.Fatal(err)
 	}
@@ -238,5 +233,106 @@ func TestTeardownRefusesOtherAccountsPlan(t *testing.T) {
 	err := tr.run(t, plan)
 	if err == nil || !strings.Contains(err.Error(), "999988887777") {
 		t.Errorf("another account's plan: %v", err)
+	}
+}
+
+// idleFor25h records calque idle in the account since 25 h before fpNow, as
+// its backstop's idle Observe does, so teardown can claim the lease.
+func (tr *teardownRun) idleFor25h(t *testing.T) *lifecycle.Client {
+	t.Helper()
+	lc, err := lifecycle.New(lifecycle.Options{
+		DynamoDB: func(string) (lifecycle.API, error) { return tr.dynamo, nil }, ControlRegion: "us-east-1",
+		Now: func() time.Time { return fpNow.Add(-25 * time.Hour) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := lc.Observe(context.Background(), tags.ToolCalque, lifecycle.ScopeGlobal, false); err != nil {
+		t.Fatal(err)
+	}
+	return lc
+}
+
+// wantReleased checks that the teardown gave its lease back without
+// finishing it: the item is still there, ACTIVE, with no lease and no
+// idleSince, so the grace starts over.
+func wantReleased(t *testing.T, lc *lifecycle.Client) {
+	t.Helper()
+	it, exists, err := lc.Get(context.Background(), tags.ToolCalque, lifecycle.ScopeGlobal)
+	switch {
+	case err != nil:
+		t.Fatal(err)
+	case !exists:
+		t.Fatal("the lease item is gone: teardown finished its lease while something was in use")
+	case it.State != lifecycle.StateActive || it.Lease != nil || !it.IdleSince.IsZero():
+		t.Errorf("lease item state %s, lease %+v, idleSince %v; want released (ACTIVE, no lease, no idleSince)", it.State, it.Lease, it.IdleSince)
+	}
+}
+
+// What is in use is refused, not deleted and not failed. Teardown still
+// deletes every idle resource, exits 0, and releases its lease rather than
+// finishing it (libs#99: in use is refused, which complete does not count).
+func TestTeardownReleasesTheLeaseWhileSomethingIsInUse(t *testing.T) {
+	tr := newTeardownRun()
+	busy := calquefootprint.PoolQueueName("busy")
+	tr.acct.AddQueue("us-east-1", busy, fpTags("pool:busy"), fpNow.Add(-72*time.Hour), 3, 0)
+	lc := tr.idleFor25h(t)
+	if err := tr.run(t, footprintJSON(t, tr.acct), "--mode", "reap", "--yes"); err != nil {
+		t.Fatalf("teardown with a queue in use: %v", err)
+	}
+	if !tr.acct.HasQueue("us-east-1", busy) {
+		t.Error("the queue with messages was deleted")
+	}
+	if tr.acct.HasQueue("us-east-1", calquefootprint.PoolQueueName("m")) || tr.acct.HasRole(calquefootprint.RealRunRolePrefix+"0123456789abcdef") || tr.acct.HasObject("b", "runs/r1/manifest.json") {
+		t.Errorf("idle litter survived: %v", tr.acct.Ops())
+	}
+	out := tr.out.String()
+	if !strings.Contains(out, "refused") || !strings.Contains(out, "in use (active: 3 message(s) queued or in flight)") || strings.Contains(out, "failed") {
+		t.Errorf("output:\n%s", out)
+	}
+	wantReleased(t, lc)
+}
+
+// The same when the plan saw the queue idle and the re-check finds it in use.
+func TestTeardownReleasesTheLeaseWhenTheRecheckRefuses(t *testing.T) {
+	tr := newTeardownRun()
+	plan := footprintJSON(t, tr.acct)
+	tr.acct.SetQueueBacklog("us-east-1", calquefootprint.PoolQueueName("m"), 2)
+	lc := tr.idleFor25h(t)
+	if err := tr.run(t, plan, "--mode", "reap", "--yes", "-o", "json"); err != nil {
+		t.Fatalf("teardown with a queue busy again: %v", err)
+	}
+	if !tr.acct.HasQueue("us-east-1", calquefootprint.PoolQueueName("m")) {
+		t.Error("the queue busy again was deleted")
+	}
+	var res footprint.Result
+	if err := json.Unmarshal(tr.out.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range res.Actions {
+		if a.Type == calquefootprint.TypeQueue {
+			found = true
+			if a.Outcome != footprint.OutcomeRefused || a.Reason != "at the re-check: in use: 2 message(s) queued or in flight" {
+				t.Errorf("queue: %s %q; want refused, with the re-check's reason in the JSON", a.Outcome, a.Reason)
+			}
+		}
+	}
+	if !found {
+		t.Error("no queue in the result")
+	}
+	wantReleased(t, lc)
+}
+
+func TestCompleteCountsOnlyGoneAndKept(t *testing.T) {
+	for o, want := range map[footprint.Outcome]bool{
+		footprint.OutcomeDeleted: true, footprint.OutcomeGone: true, footprint.OutcomeKept: true, footprint.OutcomeWouldDelete: true,
+		footprint.OutcomeRefused: false, footprint.OutcomeSkipped: false, footprint.OutcomeFailed: false,
+		footprint.OutcomeStopped: false, footprint.OutcomeNotRun: false,
+	} {
+		res := &footprint.Result{Actions: []footprint.Action{{Outcome: footprint.OutcomeDeleted}, {Outcome: o}}}
+		if got := complete(res); got != want {
+			t.Errorf("complete with a step %s = %v, want %v", o, got, want)
+		}
 	}
 }

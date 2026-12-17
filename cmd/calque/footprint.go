@@ -138,7 +138,9 @@ func printFootprint(w io.Writer, fp *calquefootprint.Footprint) error {
 		if q := d.Queue; q != nil {
 			detail = fmt.Sprintf("%s (messages %d visible, %d in flight, %d delayed; workers %d)", d.Why, q.Visible, q.InFlight, q.Delayed, len(q.Workers))
 		}
-		if !r.Deletable && r.Reason != "" {
+		// What is in use already says why in its detail; anything else the
+		// guard refuses is kept for good.
+		if !r.Deletable && r.Reason != "" && !strings.HasPrefix(r.Reason, footprint.ReasonInUse) {
 			detail += "; kept: " + r.Reason
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%v\t%s\n", strings.TrimPrefix(r.Type, "AWS::"), r.Region, r.Name, r.Ownership, r.Class, r.Deletable, detail)
@@ -294,11 +296,11 @@ func runTeardown(ctx context.Context, o teardownOpts, env teardownEnv) error {
 	if res == nil {
 		return execErr
 	}
-	failed := realFailures(res)
+	failed := failures(res)
 	if shared {
 		// The lease is done either way: Finish when everything deletable
-		// went, Release (the grace starts over) when anything was in use or
-		// failed, so the next teardown re-judges.
+		// went, Release (the grace starts over) when anything was in use
+		// (refused) or failed, so the next teardown re-judges.
 		var lerr error
 		if complete(res) {
 			lerr = lease.Finish(ctx)
@@ -327,8 +329,10 @@ func runTeardown(ctx context.Context, o teardownOpts, env teardownEnv) error {
 	return nil
 }
 
-// complete reports whether every step ended with its resource gone or kept by
-// the guard (user data, a legacy name): nothing in use, failed or cut short.
+// complete reports whether every step ended with its resource gone, or kept
+// for good by the guard (user data, a legacy name, not calque's): nothing in
+// use or changed since the plan (refused), skipped behind one, failed or cut
+// short. Only then does teardown finish its lease rather than release it.
 func complete(res *footprint.Result) bool {
 	for _, a := range res.Actions {
 		switch a.Outcome {
@@ -340,16 +344,10 @@ func complete(res *footprint.Result) bool {
 	return true
 }
 
-// realFailures counts the failed steps that were not just a resource found
-// in use (calquefootprint.ErrActive), which is a normal outcome.
-func realFailures(res *footprint.Result) int {
-	n := 0
-	for _, a := range res.Actions {
-		if (a.Outcome == footprint.OutcomeFailed || a.Outcome == footprint.OutcomeStopped) && !errors.Is(a.Err, calquefootprint.ErrActive) {
-			n++
-		}
-	}
-	return n
+// failures counts the failed and stopped steps. A resource found in use is
+// refused, not failed: a normal outcome, and not counted.
+func failures(res *footprint.Result) int {
+	return res.Count(footprint.OutcomeFailed) + res.Count(footprint.OutcomeStopped)
 }
 
 // teardownLease claims calque's account-wide teardown lease in the lifecycle
@@ -408,9 +406,7 @@ func printResult(w io.Writer, res *footprint.Result) error {
 	counts := map[string]int{}
 	for _, a := range res.Actions {
 		outcome, reason := string(a.Outcome), a.Reason
-		if a.Outcome == footprint.OutcomeFailed && errors.Is(a.Err, calquefootprint.ErrActive) {
-			outcome, reason = "in-use", errText(a.Err)
-		} else if a.Err != nil {
+		if a.Err != nil {
 			reason += ": " + a.Err.Error()
 		}
 		counts[outcome]++
@@ -426,14 +422,4 @@ func printResult(w io.Writer, res *footprint.Result) error {
 	sort.Strings(parts)
 	_, _ = fmt.Fprintf(w, "\n%s\n", strings.Join(parts, ", "))
 	return nil
-}
-
-// errText is the in-use reason without the executor's and the deleter's
-// prefixes.
-func errText(err error) string {
-	s := err.Error()
-	if i := strings.Index(s, calquefootprint.ErrActive.Error()+": "); i >= 0 {
-		return s[i+len(calquefootprint.ErrActive.Error())+2:]
-	}
-	return s
 }
