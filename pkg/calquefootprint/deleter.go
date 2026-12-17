@@ -22,11 +22,18 @@ import (
 	"github.com/spore-host/libs/tags/s3tags"
 )
 
-// ErrActive is what the Deleter's Describe returns (wrapped) for a resource
-// that is in use as of the re-check: a queue with workers or messages, a role
-// a live instance uses, a security group with network interfaces, an
-// instance. footprint.Execute records it as a failed step, so nothing it
-// depends on is deleted either.
+// ErrActive is the cause of the Deleter's refusal of a resource that its
+// re-check finds in use: a queue with workers or messages, a role a live
+// instance uses, a security group with network interfaces, an instance, or
+// anything created or written within the grace. Describe returns it inside a
+// *footprint.RefusalError whose Reason starts with "in use: " and says why,
+// so errors.Is(err, ErrActive) holds. footprint.Execute records the step
+// refused, with that reason and no error, and skips everything the resource
+// depends on.
+//
+// A re-check that cannot read what may be using a resource (an instance
+// listing that fails, say) is not a refusal: Describe returns that error, the
+// step fails, and the resource and what it depends on are left all the same.
 var ErrActive = errors.New("calquefootprint: in use")
 
 // errNotTeardown is what Delete returns for the types teardown never deletes.
@@ -37,7 +44,8 @@ type DeleterOptions struct {
 	// Regions are where the re-check looks for instances using a role or
 	// instance profile. Pass every region enabled in the account: a role is
 	// global, and an instance in a region not listed here would be missed.
-	// With none, every role and profile re-checks as active.
+	// With none, the re-check of every role and profile fails, since it
+	// cannot tell whether an instance uses it, and none is deleted.
 	Regions []string
 	// Now is the clock; time.Now if nil.
 	Now func() time.Time
@@ -61,9 +69,10 @@ type DeleterOptions struct {
 //     rule that references it (its own and other groups'), and deletes it;
 //   - S3 object: re-checks its age and class, then DeleteObject by key.
 //
-// Instances re-check as active, and AMIs and snapshots as user data; Delete
-// refuses all three. Instances end with their pool, fleet or run; AMIs with
-// `calque ami delete`.
+// Each re-check refuses (ErrActive, in a *footprint.RefusalError) what it
+// finds in use, and fails on what it cannot read. Instances re-check as in
+// use, and AMIs and snapshots as user data; Delete refuses all three.
+// Instances end with their pool, fleet or run; AMIs with `calque ami delete`.
 func NewDeleter(c Clients, o DeleterOptions) footprint.ByType {
 	if o.Now == nil {
 		o.Now = time.Now
@@ -90,8 +99,9 @@ type deleter struct {
 	o DeleterOptions
 }
 
+// active is the re-check's refusal of a resource it found in use.
 func active(format string, a ...any) error {
-	return fmt.Errorf("%w: %s", ErrActive, fmt.Sprintf(format, a...))
+	return &footprint.RefusalError{Reason: footprint.ReasonInUse + ": " + fmt.Sprintf(format, a...), Err: ErrActive}
 }
 
 func notFound(what string) error { return fmt.Errorf("%w: %s", footprint.ErrNotFound, what) }
@@ -105,20 +115,21 @@ func (d *deleter) young(t map[string]string, fallback time.Time) bool {
 }
 
 // profileUsers returns the live instances, in d.o.Regions, using the
-// instance profile profileARN.
+// instance profile profileARN. An error means it could not tell: the caller
+// fails the step rather than refusing it as in use.
 func (d *deleter) profileUsers(ctx context.Context, profileARN string) ([]string, error) {
 	if len(d.o.Regions) == 0 {
-		return nil, errors.New("no regions to check for instances using it")
+		return nil, errors.New("could not check for instances using it: no regions to check")
 	}
 	var ids []string
 	for _, region := range d.o.Regions {
 		api, err := d.c.EC2(region)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("could not check %s for instances using it: %w", region, err)
 		}
 		ins, err := describeInstances(ctx, api, region, liveInstanceFilters(ec2types.Filter{Name: aws.String("iam-instance-profile.arn"), Values: []string{profileARN}}))
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", region, err)
+			return nil, fmt.Errorf("could not check %s for instances using it: %w", region, err)
 		}
 		for _, i := range ins {
 			ids = append(ids, i.ID)
@@ -360,7 +371,7 @@ func (p profileDeleter) Describe(ctx context.Context, r footprint.Resource) (foo
 	t := iamtags.ToMap(prof.Tags)
 	users, err := p.d.profileUsers(ctx, aws.ToString(prof.Arn))
 	if err != nil {
-		return footprint.Resource{}, active("could not check for instances using it: %v", err)
+		return footprint.Resource{}, err
 	}
 	if len(users) > 0 {
 		return footprint.Resource{}, active("used by %s", strings.Join(users, ", "))
@@ -430,7 +441,7 @@ func (rd roleDeleter) Describe(ctx context.Context, r footprint.Resource) (footp
 	for _, prof := range profiles {
 		users, err := rd.d.profileUsers(ctx, aws.ToString(prof.Arn))
 		if err != nil {
-			return footprint.Resource{}, active("could not check for instances using it: %v", err)
+			return footprint.Resource{}, fmt.Errorf("instance profile %s: %w", aws.ToString(prof.InstanceProfileName), err)
 		}
 		if len(users) > 0 {
 			return footprint.Resource{}, active("used through instance profile %s by %s", aws.ToString(prof.InstanceProfileName), strings.Join(users, ", "))

@@ -20,6 +20,61 @@ per [semver.org](https://semver.org/#spec-item-4).
   `golang.org/x/crypto/openpgp v0.1.0-deprecated` for spawn's plugin
   signature checks (`spawn/pkg/plugin`). lagotto carries the same module.
 
+### Changed
+
+- **`github.com/spore-host/libs` v0.55.0 → v0.60.0** (libs#99, libs#100,
+  libs#103; for calque#229). The shared delete guard now refuses whatever is in use,
+  and the shared executor reports it `refused` rather than `failed`.
+  Nothing in use is deleted, as before, and an idle teardown still removes
+  everything else (spore-host/spore-host#752). The lifecycle lease changes
+  in v0.56.0 to v0.58.0 (timed creator marks, `MarkBound`, idle `Observe`
+  stamps, `Suspend`, lock leases) need nothing from calque: its teardown
+  only claims, heartbeats, releases and finishes its one account-wide
+  lease, never marks, and calls `Observe` only on its in-memory no-lease
+  table. Its DynamoDB permissions are unchanged. The CloudFormation rule
+  (libs#100) changes nothing either, since calque deploys no stacks: a
+  calque resource tagged `aws:cloudformation:*` would be kept.
+
+- **`calque footprint`: what is in use is no longer `deletable`.** A
+  resource classed `active` reads `deletable: false`, with the reason
+  `in use` followed by why: `in use (active: 1 live worker(s))`. Before, it
+  read `deletable: true`, and only the teardown re-check kept it. The table
+  shows the why once, in its detail.
+
+- **`calque teardown`: what is in use reads `refused`, not `in-use` or
+  `failed`.** What the plan classes `active` is refused without being read
+  again, with the footprint's reason. What the re-check finds in use is
+  refused with the re-check's reason (`at the re-check: in use: 2
+  message(s) queued or in flight`). Either way, everything it depends on is
+  skipped. `-o json` now carries that reason; before, the row was `failed`
+  and the JSON left out why. Teardown still exits 0, and still releases its
+  lease rather than finishing it while anything is in use, so the 24 h
+  grace starts over. Tests now pin both.
+
+- **`calque teardown --plan <old file>` no longer deletes what that plan
+  classed `active`**, even once it has gone idle. Before, the re-check
+  would have deleted it. A plan is a snapshot: run `calque footprint`
+  again, and teardown removes what the fresh plan finds idle.
+
+- **`calque teardown`: a re-check that cannot read whether an instance uses
+  a role or instance profile now fails the step.** That covers an
+  `ec2:DescribeInstances` that is denied or throttled in any enabled
+  region. The resource is still kept, along with everything it depends on.
+  But the row reads `failed` with the error, and **teardown exits
+  non-zero**, where it used to read `in-use` and exit 0. So a denied
+  region no longer passes for one where calque is busy in the report logs
+  read before the reap flip (calque#229). This matches spawn#1735. Every
+  other read the re-check makes already failed this way.
+
+- **`pkg/calquefootprint`**: the Deleter's `Describe` refuses what it finds
+  in use with a `*footprint.RefusalError` (reason `in use: ...`) wrapping
+  `ErrActive`. So `errors.Is(err, ErrActive)` still holds, and
+  `footprint.Execute` records the step `refused`, not `failed`. With no
+  `DeleterOptions.Regions`, the re-check of every role and profile fails
+  rather than refusing it as in use. The package doc's reaper example
+  called a nonexistent `calquefootprint.Idle(fp.Report)`; it is
+  `fp.Idle()`.
+
 ## [0.7.0] - 2026-11-20
 
 ### Added

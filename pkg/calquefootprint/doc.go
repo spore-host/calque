@@ -26,9 +26,9 @@
 //
 // Classify then judges each resource (see its doc), and footprint.Deletable
 // gives the verdict: only a resource tagged managed-by=calque, named like
-// one of Patterns, and not user data is ever deletable. A resource that
-// matched only by name (made before calque#227 tagged everything) is
-// reported, never deleted.
+// one of Patterns, not user data and not in use (class active) is ever
+// deletable. A resource that matched only by name (made before calque#227
+// tagged everything) is reported, never deleted.
 //
 // # Use from the reaper
 //
@@ -42,7 +42,7 @@
 //	}, time.Now())
 //	// fp.Report is a footprint.Report: log it (report mode), or judge
 //	// calque idle when no resource is active:
-//	idle := calquefootprint.Idle(fp.Report)
+//	idle, why := fp.Idle()
 //
 // Pass AllRegions only with every enabled region: an IAM role is judged
 // unused only if no instance in any region uses it. The reaper has no
@@ -54,6 +54,11 @@
 //	res, err := footprint.Execute(ctx, plan, footprint.ModeReap,
 //		calquefootprint.NewDeleter(clients, calquefootprint.DeleterOptions{Regions: regions}), lease)
 //
-// The Deleter re-checks every resource before deleting it, and refuses
-// (ErrActive) one that is in use by then.
+// Execute refuses, unread, what the plan classes active, and skips what it
+// depends on. The Deleter re-checks every other resource before deleting it,
+// and refuses one that is in use by then (a *footprint.RefusalError wrapping
+// ErrActive): Execute records both refused, with the reason. A re-check that
+// cannot read what may be using a resource fails the step instead. A plan is
+// a snapshot: make a fresh one, since what it classed active stays refused
+// even after it goes idle.
 package calquefootprint
