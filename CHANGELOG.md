@@ -9,6 +9,8 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
 ### Security
 
 - **Go 1.26.12 and `golang.org/x/net` v0.64.0** (#247), which fix
