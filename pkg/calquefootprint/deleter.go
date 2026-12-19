@@ -70,7 +70,10 @@ type DeleterOptions struct {
 //   - S3 object: re-checks its age and class, then DeleteObject by key.
 //
 // Each re-check refuses (ErrActive, in a *footprint.RefusalError) what it
-// finds in use, and fails on what it cannot read. Instances re-check as in
+// finds in use, and fails on what it cannot read. The queue, profile, role
+// and security group deleters make the same re-check again right before the
+// first change they make (calque#229): what started using one since its
+// Describe is refused at the delete, with nothing changed. Instances re-check as in
 // use, and AMIs and snapshots as user data; Delete refuses all three.
 // Instances end with their pool, fleet or run; AMIs with `calque ami delete`.
 func NewDeleter(c Clients, o DeleterOptions) footprint.ByType {
@@ -279,41 +282,57 @@ func isIAMNotFound(err error) bool {
 type queueDeleter struct{ d *deleter }
 
 func (q queueDeleter) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
-	api, err := q.d.c.SQS(r.Region)
+	live, err := q.recheck(ctx, r)
 	if err != nil {
 		return footprint.Resource{}, err
-	}
-	u, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(r.Name)})
-	if IsQueueNotFound(err) {
-		return footprint.Resource{}, notFound("queue " + r.Name)
-	}
-	if err != nil {
-		return footprint.Resource{}, err
-	}
-	live, err := readQueue(ctx, api, r.Region, aws.ToString(u.QueueUrl))
-	if IsQueueNotFound(err) {
-		return footprint.Resource{}, notFound("queue " + r.Name)
-	}
-	if err != nil {
-		return footprint.Resource{}, err
-	}
-	if n := live.Visible + live.InFlight + live.Delayed; n > 0 {
-		return footprint.Resource{}, active("%d message(s) queued or in flight", n)
-	}
-	ws, err := q.d.queueWorkers(ctx, r.Region, r.Name)
-	if err != nil {
-		return footprint.Resource{}, err
-	}
-	if len(ws) > 0 {
-		return footprint.Resource{}, active("%d live worker(s): %s", len(ws), strings.Join(ws, ", "))
-	}
-	if q.d.young(live.Tags, live.Created) {
-		return footprint.Resource{}, active("created within the %s grace", q.d.o.Grace)
 	}
 	return footprint.Resource{Name: live.Name, Tags: live.Tags}, nil
 }
 
+// recheck reads the queue and refuses it (active) while it holds messages,
+// queued, in flight or delayed, has a live worker, or is within the grace.
+func (q queueDeleter) recheck(ctx context.Context, r footprint.Resource) (Queue, error) {
+	api, err := q.d.c.SQS(r.Region)
+	if err != nil {
+		return Queue{}, err
+	}
+	u, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(r.Name)})
+	if IsQueueNotFound(err) {
+		return Queue{}, notFound("queue " + r.Name)
+	}
+	if err != nil {
+		return Queue{}, err
+	}
+	live, err := readQueue(ctx, api, r.Region, aws.ToString(u.QueueUrl))
+	if IsQueueNotFound(err) {
+		return Queue{}, notFound("queue " + r.Name)
+	}
+	if err != nil {
+		return Queue{}, err
+	}
+	if n := live.Visible + live.InFlight + live.Delayed; n > 0 {
+		return Queue{}, active("%d message(s) queued or in flight", n)
+	}
+	ws, err := q.d.queueWorkers(ctx, r.Region, r.Name)
+	if err != nil {
+		return Queue{}, err
+	}
+	if len(ws) > 0 {
+		return Queue{}, active("%d live worker(s): %s", len(ws), strings.Join(ws, ", "))
+	}
+	if q.d.young(live.Tags, live.Created) {
+		return Queue{}, active("created within the %s grace", q.d.o.Grace)
+	}
+	return live, nil
+}
+
+// Delete reads the queue again right before deleting it, as Describe did: a
+// message sent or a worker started since the re-check keeps it (calque#229,
+// the rule spawn's teardown follows, spawn#1743).
 func (q queueDeleter) Delete(ctx context.Context, r footprint.Resource) error {
+	if _, err := q.recheck(ctx, r); err != nil {
+		return err
+	}
 	api, err := q.d.c.SQS(r.Region)
 	if err != nil {
 		return err
@@ -387,46 +406,56 @@ func (g grantDeleter) Delete(ctx context.Context, r footprint.Resource) error {
 type profileDeleter struct{ d *deleter }
 
 func (p profileDeleter) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
+	prof, err := p.recheck(ctx, r)
+	if err != nil {
+		return footprint.Resource{}, err
+	}
+	return footprint.Resource{Name: aws.ToString(prof.InstanceProfileName), Tags: iamtags.ToMap(prof.Tags)}, nil
+}
+
+// recheck reads the profile and refuses it (active) while a live instance in
+// any of d.o.Regions uses it, a queue its role's grants name is active, or
+// it is within the grace.
+func (p profileDeleter) recheck(ctx context.Context, r footprint.Resource) (*iamtypes.InstanceProfile, error) {
 	got, err := p.d.c.IAM.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(r.Name)})
 	if isIAMNotFound(err) {
-		return footprint.Resource{}, notFound("instance profile " + r.Name)
+		return nil, notFound("instance profile " + r.Name)
 	}
 	if err != nil {
-		return footprint.Resource{}, err
+		return nil, err
 	}
 	prof := got.InstanceProfile
-	t := iamtags.ToMap(prof.Tags)
 	users, err := p.d.profileUsers(ctx, aws.ToString(prof.Arn))
 	if err != nil {
-		return footprint.Resource{}, err
+		return nil, err
 	}
 	if len(users) > 0 {
-		return footprint.Resource{}, active("used by %s", strings.Join(users, ", "))
+		return nil, active("used by %s", strings.Join(users, ", "))
 	}
 	for _, role := range prof.Roles {
 		why, err := p.d.activeGrant(ctx, aws.ToString(role.RoleName))
 		if err != nil {
-			return footprint.Resource{}, err
+			return nil, err
 		}
 		if why != "" {
-			return footprint.Resource{}, active("its role %s: %s", aws.ToString(role.RoleName), why)
+			return nil, active("its role %s: %s", aws.ToString(role.RoleName), why)
 		}
 	}
-	if p.d.young(t, aws.ToTime(prof.CreateDate)) {
-		return footprint.Resource{}, active("created within the %s grace", p.d.o.Grace)
+	if p.d.young(iamtags.ToMap(prof.Tags), aws.ToTime(prof.CreateDate)) {
+		return nil, active("created within the %s grace", p.d.o.Grace)
 	}
-	return footprint.Resource{Name: aws.ToString(prof.InstanceProfileName), Tags: t}, nil
+	return prof, nil
 }
 
+// Delete reads the profile and the instances that may use it again right
+// before deleting it, as Describe did: an instance launched with it since
+// the re-check keeps it (calque#229, spawn#1743's rule).
 func (p profileDeleter) Delete(ctx context.Context, r footprint.Resource) error {
-	got, err := p.d.c.IAM.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(r.Name)})
-	if isIAMNotFound(err) {
-		return notFound("instance profile " + r.Name)
-	}
+	prof, err := p.recheck(ctx, r)
 	if err != nil {
 		return err
 	}
-	return deleteProfile(ctx, p.d.c.IAM, got.InstanceProfile)
+	return deleteProfile(ctx, p.d.c.IAM, prof)
 }
 
 // deleteProfile removes every role from the profile, then deletes it.
@@ -453,38 +482,51 @@ func deleteProfile(ctx context.Context, api IAMAPI, prof *iamtypes.InstanceProfi
 type roleDeleter struct{ d *deleter }
 
 func (rd roleDeleter) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
+	role, err := rd.recheck(ctx, r)
+	if err != nil {
+		return footprint.Resource{}, err
+	}
+	return footprint.Resource{Name: aws.ToString(role.RoleName), Tags: iamtags.ToMap(role.Tags)}, nil
+}
+
+// recheck reads the role and refuses it (active) while a live instance in
+// any of d.o.Regions uses it through any of its instance profiles, a queue
+// its grants name is active, or it is within the grace.
+func (rd roleDeleter) recheck(ctx context.Context, r footprint.Resource) (*iamtypes.Role, error) {
 	got, err := rd.d.c.IAM.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(r.Name)})
 	if isIAMNotFound(err) {
-		return footprint.Resource{}, notFound("role " + r.Name)
+		return nil, notFound("role " + r.Name)
 	}
 	if err != nil {
-		return footprint.Resource{}, err
+		return nil, err
 	}
-	t := iamtags.ToMap(got.Role.Tags)
 	profiles, err := rd.profilesFor(ctx, r.Name)
+	if isIAMNotFound(err) {
+		return nil, notFound("role " + r.Name)
+	}
 	if err != nil {
-		return footprint.Resource{}, err
+		return nil, err
 	}
 	for _, prof := range profiles {
 		users, err := rd.d.profileUsers(ctx, aws.ToString(prof.Arn))
 		if err != nil {
-			return footprint.Resource{}, fmt.Errorf("instance profile %s: %w", aws.ToString(prof.InstanceProfileName), err)
+			return nil, fmt.Errorf("instance profile %s: %w", aws.ToString(prof.InstanceProfileName), err)
 		}
 		if len(users) > 0 {
-			return footprint.Resource{}, active("used through instance profile %s by %s", aws.ToString(prof.InstanceProfileName), strings.Join(users, ", "))
+			return nil, active("used through instance profile %s by %s", aws.ToString(prof.InstanceProfileName), strings.Join(users, ", "))
 		}
 	}
 	why, err := rd.d.activeGrant(ctx, r.Name)
 	if err != nil {
-		return footprint.Resource{}, err
+		return nil, err
 	}
 	if why != "" {
-		return footprint.Resource{}, active("%s", why)
+		return nil, active("%s", why)
 	}
-	if rd.d.young(t, aws.ToTime(got.Role.CreateDate)) {
-		return footprint.Resource{}, active("created within the %s grace", rd.d.o.Grace)
+	if rd.d.young(iamtags.ToMap(got.Role.Tags), aws.ToTime(got.Role.CreateDate)) {
+		return nil, active("created within the %s grace", rd.d.o.Grace)
 	}
-	return footprint.Resource{Name: aws.ToString(got.Role.RoleName), Tags: t}, nil
+	return got.Role, nil
 }
 
 func (rd roleDeleter) profilesFor(ctx context.Context, role string) ([]iamtypes.InstanceProfile, error) {
@@ -503,11 +545,17 @@ func (rd roleDeleter) profilesFor(ctx context.Context, role string) ([]iamtypes.
 	}
 }
 
-// Delete takes the role apart in the order IAM requires: out of every
+// Delete reads the role, its profiles' instances and its grants' queues again
+// right before taking it apart, as Describe did: a launch or a message since
+// the re-check keeps it, with nothing changed (calque#229, spawn#1743's rule).
+// It then takes the role apart in the order IAM requires: out of every
 // instance profile (deleting the profiles calque owns), then its inline
 // policies, then its managed policies (detached, never deleted), then the
 // role.
 func (rd roleDeleter) Delete(ctx context.Context, r footprint.Resource) error {
+	if _, err := rd.recheck(ctx, r); err != nil {
+		return err
+	}
 	api := rd.d.c.IAM
 	profiles, err := rd.profilesFor(ctx, r.Name)
 	if isIAMNotFound(err) {
@@ -600,12 +648,8 @@ func (s sgDeleter) Describe(ctx context.Context, r footprint.Resource) (footprin
 		return footprint.Resource{}, notFound("security group " + id)
 	}
 	g := out.SecurityGroups[0]
-	enis, err := groupENIs(ctx, api, id)
-	if err != nil {
+	if err := s.unused(ctx, api, id); err != nil {
 		return footprint.Resource{}, err
-	}
-	if len(enis) > 0 {
-		return footprint.Resource{}, active("used by network interface(s) %s", strings.Join(enis, ", "))
 	}
 	t := ec2tags.ToMap(g.Tags)
 	if s.d.young(t, time.Time{}) {
@@ -614,7 +658,22 @@ func (s sgDeleter) Describe(ctx context.Context, r footprint.Resource) (footprin
 	return footprint.Resource{Name: aws.ToString(g.GroupName), Tags: t}, nil
 }
 
-// Delete revokes every rule that references the group, in the group itself
+// unused refuses the group (active) while a network interface uses it.
+func (sgDeleter) unused(ctx context.Context, api EC2API, id string) error {
+	enis, err := groupENIs(ctx, api, id)
+	if err != nil {
+		return err
+	}
+	if len(enis) > 0 {
+		return active("used by network interface(s) %s", strings.Join(enis, ", "))
+	}
+	return nil
+}
+
+// Delete reads the group's network interfaces again right before touching
+// it, as Describe did: an instance or mount target that took it since the
+// re-check keeps it, with no rule revoked (calque#229, spawn#1743's rule).
+// It then revokes every rule that references the group, in the group itself
 // (the self-referencing NFS ingress) and in any other group of the account
 // (an EFS mount target's group allowing NFS from it), then deletes it. Only
 // the rules naming this group are revoked; nothing else in another group is
@@ -625,6 +684,9 @@ func (s sgDeleter) Delete(ctx context.Context, r footprint.Resource) error {
 		return err
 	}
 	id := groupID(r.ARN)
+	if err := s.unused(ctx, api, id); err != nil {
+		return err
+	}
 	referrers := map[string]bool{}
 	for _, filter := range []string{"ip-permission.group-id", "egress.ip-permission.group-id"} {
 		out, err := api.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{Filters: []ec2types.Filter{{Name: aws.String(filter), Values: []string{id}}}})
