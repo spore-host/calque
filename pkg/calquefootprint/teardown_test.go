@@ -436,3 +436,84 @@ func TestStalePlanKeepsWhatItClassedActive(t *testing.T) {
 		t.Errorf("idle queue on a fresh plan: %s", got)
 	}
 }
+
+// NewAccountDeleter is what spawn's reaper reaps calque with (spawn#1657,
+// calque#229): an inventory with no buckets, and Clients with no S3. It
+// deletes what NewDeleter deletes, in the same order, and makes no S3 call.
+func TestAccountDeleterReapsWithoutS3(t *testing.T) {
+	a := seed()
+	c := ClientsFromConfig(a.Config())
+	fp, err := Inventory(context.Background(), c, Options{
+		Account: acct, Regions: []string{"us-east-1", "us-west-2"}, AllRegions: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.S3 = nil // the reaper builds no S3 client
+	plan, err := footprint.NewPlan(Tool, Patterns(), fp.Report.Resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewAccountDeleter(c, DeleterOptions{Regions: []string{"us-east-1", "us-west-2"}, Now: func() time.Time { return now }})
+	if _, ok := d[TypeObject]; ok {
+		t.Fatal("NewAccountDeleter has an S3 object deleter")
+	}
+	res, err := footprint.Execute(context.Background(), plan, footprint.ModeReap, d, localLease(t))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	for _, op := range a.Ops() {
+		if strings.HasPrefix(op, "S3:") {
+			t.Errorf("an S3 call: %q", op)
+		}
+	}
+	for _, want := range []struct{ typ, name string }{
+		{TypeQueue, PoolQueueName("org/idle")}, {TypeQueue, RunQueueName("run1")},
+		{TypeRole, FleetWorkerRole}, {TypeRole, realRun}, {TypeInstanceProfile, realRun}, {TypeSecurityGroup, NFSSecurityGroupName},
+	} {
+		found := false
+		for _, act := range res.Actions {
+			if act.Type == want.typ && act.Name == want.name && act.Outcome == footprint.OutcomeDeleted {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s %s was not deleted", want.typ, want.name)
+		}
+	}
+	if !a.HasQueue("us-east-1", PoolQueueName("org/busy")) || !a.HasRole(PoolWorkerRole) || !a.HasGroup("us-east-1", "sg-0aaa") {
+		t.Error("what is in use was deleted")
+	}
+	if !a.HasObject("b", "runs/r1/artifacts/warmd") {
+		t.Error("an S3 object was deleted")
+	}
+}
+
+// A plan row NewAccountDeleter has no deleter for (an S3 object, from a
+// footprint that named a bucket) fails, and nothing is deleted for it.
+func TestAccountDeleterFailsAnObjectRow(t *testing.T) {
+	a := seed()
+	fp, c := inventory(t, a) // names bucket b
+	c.S3 = nil
+	plan, err := footprint.NewPlan(Tool, Patterns(), fp.Report.Resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewAccountDeleter(c, DeleterOptions{Regions: []string{"us-east-1", "us-west-2"}, Now: func() time.Time { return now }})
+	res, err := footprint.Execute(context.Background(), plan, footprint.ModeReap, d, localLease(t))
+	if err == nil {
+		t.Error("Execute reported no failure for the object rows")
+	}
+	obj := outcome(t, res, TypeObject, "runs/r1/artifacts/warmd")
+	if obj.Outcome != footprint.OutcomeFailed || obj.Err == nil || !strings.Contains(obj.Err.Error(), "no deleter for resource type") {
+		t.Errorf("object row: %s %v; want failed, no deleter", obj.Outcome, obj.Err)
+	}
+	if !a.HasObject("b", "runs/r1/artifacts/warmd") {
+		t.Error("the object was deleted")
+	}
+	for _, op := range a.Ops() {
+		if strings.HasPrefix(op, "S3:") {
+			t.Errorf("an S3 call: %q", op)
+		}
+	}
+}

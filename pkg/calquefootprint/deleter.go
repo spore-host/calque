@@ -74,20 +74,47 @@ type DeleterOptions struct {
 // use, and AMIs and snapshots as user data; Delete refuses all three.
 // Instances end with their pool, fleet or run; AMIs with `calque ami delete`.
 func NewDeleter(c Clients, o DeleterOptions) footprint.ByType {
+	d := newDeleter(c, o)
+	byType := d.accountTypes()
+	byType[TypeObject] = objectDeleter{d}
+	return byType
+}
+
+// NewAccountDeleter is [NewDeleter] without S3 objects, for a backstop that
+// inventories an account without Options.Buckets, as spawn's reaper does
+// (spore-host/spawn#1657, calque#229). It re-checks and deletes queues,
+// queue grants, instance profiles, roles and calque-nfs-sg exactly as
+// NewDeleter does, and refuses instances, AMIs and snapshots the same way.
+//
+// It has no deleter for AWS::S3::Object, so footprint.Execute fails a plan
+// row of that type ("no deleter for resource type") and deletes nothing for
+// it, or for what it depends on. It never calls Clients.S3, which may be nil,
+// and no S3 call is reachable from it: a caller needs no S3 grant for it, and
+// an inventory of the caller's call graph (spawn's internal/iamcoverage)
+// asks for none. S3 objects are left to `calque teardown --bucket`.
+func NewAccountDeleter(c Clients, o DeleterOptions) footprint.ByType {
+	return newDeleter(c, o).accountTypes()
+}
+
+func newDeleter(c Clients, o DeleterOptions) *deleter {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
 	if o.Grace <= 0 {
 		o.Grace = Grace
 	}
-	d := &deleter{c: c, o: o}
+	return &deleter{c: c, o: o}
+}
+
+// accountTypes are the deleters of every type but S3 objects: what
+// NewAccountDeleter returns, and what NewDeleter adds objects to.
+func (d *deleter) accountTypes() footprint.ByType {
 	return footprint.ByType{
 		TypeQueue:           queueDeleter{d},
 		TypeRolePolicy:      grantDeleter{d},
 		TypeInstanceProfile: profileDeleter{d},
 		TypeRole:            roleDeleter{d},
 		TypeSecurityGroup:   sgDeleter{d},
-		TypeObject:          objectDeleter{d},
 		TypeInstance:        instanceDeleter{d},
 		TypeImage:           userDataDeleter{d},
 		TypeSnapshot:        userDataDeleter{d},

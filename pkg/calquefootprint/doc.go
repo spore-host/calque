@@ -52,7 +52,12 @@
 //
 //	plan, err := footprint.NewPlan(calquefootprint.Tool, calquefootprint.Patterns(), fp.Report.Resources)
 //	res, err := footprint.Execute(ctx, plan, footprint.ModeReap,
-//		calquefootprint.NewDeleter(clients, calquefootprint.DeleterOptions{Regions: regions}), lease)
+//		calquefootprint.NewAccountDeleter(clients, calquefootprint.DeleterOptions{Regions: regions}), lease)
+//
+// NewAccountDeleter is NewDeleter without S3 objects, for a caller that names
+// no buckets: it never calls Clients.S3, and no S3 call is reachable from it,
+// so the reaper's role needs no S3 grant for calque (spawn#1657). A plan row
+// of type AWS::S3::Object fails with it, deleting nothing.
 //
 // Execute refuses, unread, what the plan classes active, and skips what it
 // depends on. The Deleter re-checks every other resource before deleting it,

@@ -71,6 +71,15 @@ per [semver.org](https://semver.org/#spec-item-4).
   with no create mapped. It adds `golang.org/x/tools` as a test-only
   dependency.
 
+- **`calquefootprint.NewAccountDeleter`**, for spawn's reaper (calque#229,
+  spore-host/spawn#1657). It is `NewDeleter` without S3 objects: it
+  re-checks and deletes calque's queues, queue grants, instance profiles,
+  roles and `calque-nfs-sg` groups exactly as `NewDeleter` does, never calls
+  `Clients.S3`, and fails a plan row for an S3 object instead of deleting it.
+  The reaper inventories calque without buckets, so no S3 call is reachable
+  from its calque teardown and its role needs no S3 grant for it. S3 objects
+  stay with `calque teardown --bucket`. `NewDeleter` is unchanged.
+
 ### Changed
 
 - `calque teardown`'s `--lease-region` default is now the mark's region,
