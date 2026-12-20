@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
@@ -167,8 +168,9 @@ type teardownOpts struct {
 }
 
 // defaultLeaseRegion is where calque keeps its one lifecycle item (scope
-// global): the --lease-region default, and where the last mile looks.
-const defaultLeaseRegion = "us-east-1"
+// global): the --lease-region default, where the last mile looks, and where
+// every creator marks it before creating (internal/lifecyclemark, calque#252).
+const defaultLeaseRegion = lifecyclemark.ControlRegion
 
 // noLeaseFlag is hidden from --help: it is a last resort, not an option.
 const noLeaseFlag = "i-understand-no-lease"

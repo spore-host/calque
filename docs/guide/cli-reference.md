@@ -341,7 +341,7 @@ credentials belong to.
 | `--plan` | *(required)* | The footprint JSON, a file or `-` for stdin. |
 | `--mode` | `report` | `report` re-checks every resource and says what would be deleted, deleting nothing. `reap` deletes. |
 | `--yes` | `false` | **Required** with `--mode reap`. |
-| `--lease-region` | `us-east-1` | Region of the `spore-host-lifecycle` table holding calque's account-wide teardown lease. |
+| `--lease-region` | `us-east-1` | Region of the `spore-host-lifecycle` table holding calque's account-wide teardown lease. calque's creators mark the lease in `us-east-1` only, so a teardown with any other `--lease-region` is not fenced from a calque run. |
 | `-o` | `table` | `table` or `json` (the executor's result). |
 
 Dependents go first: a queue before its grant, a grant and an instance
@@ -370,6 +370,16 @@ teardown racing someone else's calque run in a shared account. Without
 it, reap refuses. A reap that removes everything deletable finishes the
 lease. One that leaves anything `refused`, `skipped`, `failed` or cut
 short releases it instead, and the 24 h grace starts over.
+
+Every calque command that creates something a teardown could delete, or
+submits work to a pool, first marks the same lease item active
+(`internal/lifecyclemark`, calque#252). A mark makes calque active again,
+so the 24 h idle grace before a teardown may claim the lease starts over.
+A command that starts while a teardown holds the lease waits up to 10
+minutes for it, then stops before creating anything, with an error saying
+a teardown is running. The
+mark's IAM is in the
+[getting-started guide](getting-started.md#what-iam-permissions-does-my-caller-identity-need).
 
 ## After a command: the last mile
 

@@ -23,6 +23,7 @@ import (
 
 	calexec "github.com/spore-host/calque/internal/exec"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/internal/plan"
 	"github.com/spore-host/calque/internal/target"
 )
@@ -98,6 +99,11 @@ func probe(instanceType, region, ami, ttl string, deadline time.Duration, spot b
 	cfg, cerr := config.LoadDefaultConfig(ctx, config.WithRegion(region))
 	if cerr != nil {
 		return cerr
+	}
+	// calque#252: mark calque's lifecycle lease before the launch. While a
+	// teardown is running nothing is launched.
+	if merr := lifecyclemark.Mark(ctx, cfg); merr != nil {
+		return merr
 	}
 	spawnClient, serr := spawnaws.NewClientWithRegion(ctx, region)
 	if serr != nil {

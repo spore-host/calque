@@ -14,6 +14,7 @@ import (
 	smithy "github.com/aws/smithy-go"
 
 	"github.com/spore-host/calque/internal/calquetags"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 	"github.com/spore-host/spawn/pkg/taskpool"
 )
@@ -75,10 +76,11 @@ const poolQueueRetentionSeconds = "345600"
 // same sizing rule as taskpool.CreateQueue.
 //
 // The queue is tagged PoolQueueTags(model) (calque#227); see
-// createTaggedQueue.
-func CreatePoolQueue(ctx context.Context, client SQSAPI, model string, visibilityTimeout int) (*SQSQueue, error) {
+// createTaggedQueue. cfg is the account's AWS config: calque's lifecycle
+// lease is marked with it before the queue is created (calque#252).
+func CreatePoolQueue(ctx context.Context, cfg aws.Config, client SQSAPI, model string, visibilityTimeout int) (*SQSQueue, error) {
 	name := PoolQueueName(model)
-	return createTaggedQueue(ctx, client, name, map[string]string{
+	return createTaggedQueue(ctx, cfg, client, name, map[string]string{
 		"VisibilityTimeout": fmt.Sprintf("%d", visibilityTimeout),
 		// The lifetime of the queue itself is "as long as the pool exists",
 		// ended by an explicit `calque pool delete`, not time; see
@@ -111,6 +113,10 @@ func RunQueueTags(runID string, now time.Time) map[string]string {
 // spawn's taskpool.CreateQueue, a caller without it gets an untagged queue
 // and a warning rather than a failed pool or fleet run.
 //
+// calque#252: it first marks calque's lifecycle lease with cfg
+// (lifecyclemark.Mark), and creates nothing if a teardown is running, since
+// that teardown may delete the queue.
+//
 // CreateQueue on an existing name returns that queue without applying the
 // tags it was given, so a queue an older calque created stays untagged by
 // it. (SQS documents only attributes as having to match an existing
@@ -121,7 +127,10 @@ func RunQueueTags(runID string, now time.Time) map[string]string {
 // which also keeps the queue's first spore-host:created). That costs one ListQueueTags per create
 // and, for a queue already tagged, nothing else. Failing to read or write
 // tags is a warning: the queue works either way.
-func createTaggedQueue(ctx context.Context, client SQSAPI, name string, attrs, want map[string]string) (*SQSQueue, error) {
+func createTaggedQueue(ctx context.Context, cfg aws.Config, client SQSAPI, name string, attrs, want map[string]string) (*SQSQueue, error) {
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil { // before the queue (calque#252)
+		return nil, fmt.Errorf("create queue %s: %w", name, err)
+	}
 	in := &sqs.CreateQueueInput{QueueName: aws.String(name), Attributes: attrs, Tags: maps.Clone(want)}
 	out, err := client.CreateQueue(ctx, in)
 	if err != nil && calquetags.IsAccessDenied(err) {
@@ -253,10 +262,18 @@ func (q *SQSQueue) Ack(ctx context.Context, receiptHandle string) error {
 // Submit enqueues one claim ref — the submitter side (calque#103's --pool
 // flag), included here since it's the natural counterpart to Claim/Ack on the
 // same queue and needs no separate type.
-func (q *SQSQueue) Submit(ctx context.Context, ref ClaimRef) error {
+//
+// calque#252: a claim is work for the queue's workers, so Submit first marks
+// calque's lifecycle lease with cfg, the submitter's AWS config, and submits
+// nothing while a teardown is running: it may be deleting this queue and the
+// role its workers run under.
+func (q *SQSQueue) Submit(ctx context.Context, cfg aws.Config, ref ClaimRef) error {
 	body, err := json.Marshal(ref)
 	if err != nil {
 		return fmt.Errorf("marshal claim ref for run %s: %w", ref.RunID, err)
+	}
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil { // before the claim (calque#252)
+		return fmt.Errorf("submit claim for run %s: %w", ref.RunID, err)
 	}
 	_, err = q.client.SendMessage(ctx, &sqs.SendMessageInput{
 		QueueUrl:    aws.String(q.url),
@@ -369,8 +386,9 @@ const runQueueRetentionSeconds = "43200"
 // (runQueueRetentionSeconds). Neither retention removes the queue: the run's
 // own teardown (DeleteRunQueueIfExists) does, and if that is skipped the
 // queue stays, tagged RunQueueTags(runID) (calque#227) so it can be found.
-func CreateRunQueue(ctx context.Context, client SQSAPI, runID string, visibilityTimeout int) (*SQSQueue, error) {
-	return createTaggedQueue(ctx, client, RunQueueName(runID), map[string]string{
+// cfg marks calque's lifecycle lease first, as for CreatePoolQueue.
+func CreateRunQueue(ctx context.Context, cfg aws.Config, client SQSAPI, runID string, visibilityTimeout int) (*SQSQueue, error) {
+	return createTaggedQueue(ctx, cfg, client, RunQueueName(runID), map[string]string{
 		"VisibilityTimeout":      fmt.Sprintf("%d", visibilityTimeout),
 		"MessageRetentionPeriod": runQueueRetentionSeconds,
 	}, RunQueueTags(runID, time.Now()))

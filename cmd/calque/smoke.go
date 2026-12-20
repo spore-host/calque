@@ -15,6 +15,7 @@ import (
 
 	calexec "github.com/spore-host/calque/internal/exec"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/internal/plan"
 	"github.com/spore-host/calque/internal/target"
 	warm "github.com/spore-host/calque/worker/warm-runner"
@@ -68,6 +69,12 @@ func smoke(o smokeOpts) (err error) {
 	// AWS clients
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(o.region))
 	if err != nil {
+		return err
+	}
+	// calque#252: mark calque's lifecycle lease before this run's first
+	// create (its S3 staging, IAM role, security group or instance). While a
+	// teardown is running nothing is created: it may delete what this makes.
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil {
 		return err
 	}
 	s3c, err := calexec.NewS3ClientForBucket(ctx, o.bucket, o.region)

@@ -17,6 +17,7 @@ import (
 	calexec "github.com/spore-host/calque/internal/exec"
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/internal/parse"
 	"github.com/spore-host/calque/internal/plan"
 	"github.com/spore-host/calque/internal/target"
@@ -71,6 +72,12 @@ func spawnRun(ctx context.Context, app ir.App, sites []calexec.SpawnCallSite, o 
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(o.region))
 	if err != nil {
+		return err
+	}
+	// calque#252: mark calque's lifecycle lease before this run's first
+	// create (its S3 staging, IAM role, security group or instance). While a
+	// teardown is running nothing is created: it may delete what this makes.
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil {
 		return err
 	}
 	s3c, err := calexec.NewS3ClientForBucket(ctx, o.bucket, o.region)

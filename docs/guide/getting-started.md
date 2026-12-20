@@ -70,6 +70,30 @@ Two different things need permissions, and they're easy to conflate:
    `iam:DeletePolicy`, `ec2:TerminateInstances` or
    `ec2:DeregisterImage`.
 
+   **The lifecycle lease mark (calque#252).** Before a command creates
+   anything a teardown could delete (a queue, an IAM role, profile or
+   grant, the NFS security group, S3 staging, an instance) or submits work
+   to a pool, calque marks itself active in your account: it writes
+   calque's one item, `tool#calque#global`, in the `spore-host-lifecycle`
+   DynamoDB table in `us-east-1`, creating the table, tagged, the first
+   time. That is what keeps an idle teardown (`calque teardown --mode
+   reap`, or a spore.host reaper) from deleting what calque is setting
+   up. It
+   needs `dynamodb:ConditionCheckItem`, `dynamodb:UpdateItem`,
+   `dynamodb:PutItem`, `dynamodb:DeleteItem`, `dynamodb:DescribeTable`,
+   `dynamodb:CreateTable` and `dynamodb:TagResource` on
+   `arn:aws:dynamodb:us-east-1:ACCOUNT:table/spore-host-lifecycle`. The
+   policy `spawn setup-account` creates for CLI users,
+   `spore-host/spawn-user-lifecycle`, grants all of them. Without them
+   calque runs as before, but unfenced: a teardown may race it. The mark
+   is silent either way (set `CALQUE_DEBUG=1` to see a failed one on
+   stderr). It is skipped in GovCloud and China, whose credentials cannot
+   reach `us-east-1`. While a
+   teardown holds calque's lease, the command waits up to 10 minutes for it
+   to finish (it says so after 30 s), then stops before creating anything,
+   with an error saying a teardown is running: run it again once the
+   teardown has finished.
+
    **The last mile (spore-host/libs#78).** After most commands calque
    spends a moment checking whether a calque teardown in your account was
    left half-done, and notes what it would do about it. It only reports:

@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 
 	"github.com/spore-host/calque/internal/calquetags"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/cohort"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/launcher"
@@ -151,6 +152,9 @@ func fleetWorkerTags(runID string, now time.Time) map[string]string {
 // reusing the exact same partial-cohort/best-effort provisioning shape,
 // just keyed by RunID instead of Model and pointed at `warmd fleet` instead
 // of `warmd pool`.
+//
+// calque#252: like ProvisionWorkers it marks calque's lifecycle lease first,
+// and provisions nothing while a teardown is running.
 func ProvisionFleetWorkers(ctx context.Context, client *spawnaws.Client, cfg FleetCreateConfig) error {
 	if cfg.Workers < 1 {
 		return fmt.Errorf("fleet: Workers must be >= 1")
@@ -161,6 +165,9 @@ func ProvisionFleetWorkers(ctx context.Context, client *spawnaws.Client, cfg Fle
 	}
 	if mv > cfg.Workers {
 		mv = cfg.Workers
+	}
+	if err := lifecyclemark.Mark(ctx, client.Config()); err != nil { // before the role, the grant and the workers (calque#252)
+		return err
 	}
 
 	ami := cfg.AMI

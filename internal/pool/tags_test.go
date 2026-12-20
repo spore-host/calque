@@ -78,7 +78,7 @@ func TestCreatePoolQueue_TaggedAtCreate(t *testing.T) {
 	cfg := awstest.Config(awstest.Services{"SQS": svc.handle})
 	tagtest.New(t, tags.ToolCalque).Install(&cfg)
 
-	if _, err := CreatePoolQueue(context.Background(), sqs.NewFromConfig(cfg), "llama", 900); err != nil {
+	if _, err := CreatePoolQueue(context.Background(), cfg, sqs.NewFromConfig(cfg), "llama", 900); err != nil {
 		t.Fatal(err)
 	}
 	got := svc.create.Tags
@@ -101,7 +101,7 @@ func TestCreateRunQueue_TaggedAtCreate(t *testing.T) {
 	cfg := awstest.Config(awstest.Services{"SQS": svc.handle})
 	tagtest.New(t, tags.ToolCalque).Install(&cfg)
 
-	if _, err := CreateRunQueue(context.Background(), sqs.NewFromConfig(cfg), "run-9", 900); err != nil {
+	if _, err := CreateRunQueue(context.Background(), cfg, sqs.NewFromConfig(cfg), "run-9", 900); err != nil {
 		t.Fatal(err)
 	}
 	got := svc.create.Tags
@@ -118,7 +118,7 @@ func TestCreateRunQueue_TaggedAtCreate(t *testing.T) {
 func TestCreatePoolQueue_ConvergesAnUntaggedExistingQueue(t *testing.T) {
 	f := newFakeSQS()
 	f.seedQueue(PoolQueueName("llama"), 0, 0) // untagged, as before calque#227
-	if _, err := CreatePoolQueue(context.Background(), f, "llama", 900); err != nil {
+	if _, err := CreatePoolQueue(context.Background(), awssdk.Config{}, f, "llama", 900); err != nil {
 		t.Fatal(err)
 	}
 	got := f.tagsOf(PoolQueueName("llama"))
@@ -139,7 +139,7 @@ func TestCreateQueue_AccessDeniedCreatesUntagged(t *testing.T) {
 		Reason: "this test's second CreateQueue is the deliberate untagged fallback for a caller without sqs:TagQueue",
 	}).Install(&cfg)
 
-	if _, err := CreatePoolQueue(context.Background(), sqs.NewFromConfig(cfg), "llama", 900); err != nil {
+	if _, err := CreatePoolQueue(context.Background(), cfg, sqs.NewFromConfig(cfg), "llama", 900); err != nil {
 		t.Fatal(err)
 	}
 	if svc.create == nil || svc.create.Tags != nil {
@@ -157,7 +157,7 @@ func TestCreateQueue_AccessDeniedCreatesUntagged(t *testing.T) {
 func TestCreateQueue_AlreadyExistsRetriesUntagged(t *testing.T) {
 	svc := &sqsService{createErrs: []error{&sqstypes.QueueNameExists{Message: awssdk.String("tags differ")}}, tags: map[string]string{}}
 	cfg := awstest.Config(awstest.Services{"SQS": svc.handle})
-	if _, err := CreatePoolQueue(context.Background(), sqs.NewFromConfig(cfg), "llama", 900); err != nil {
+	if _, err := CreatePoolQueue(context.Background(), cfg, sqs.NewFromConfig(cfg), "llama", 900); err != nil {
 		t.Fatal(err)
 	}
 	if len(svc.tagged) != 1 || !tags.IsManagedBy(svc.tagged[0], tags.ToolCalque) {
