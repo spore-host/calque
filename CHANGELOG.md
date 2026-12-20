@@ -9,6 +9,8 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
 ### Added
 
 - **calque marks its lifecycle lease before it creates anything** (#252,
