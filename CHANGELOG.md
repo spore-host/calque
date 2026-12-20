@@ -24,7 +24,7 @@ per [semver.org](https://semver.org/#spec-item-4).
   So calque runs `reap` as `report`, behind a switch that is off
   (`lastMileReapEnabled`), and says so under `CALQUE_DEBUG`.
 - Requires spore-host/libs at the pseudo-version of spore-host/libs#106
-  (`v0.60.1-0.20261220061754-db61838ba2d5`), until that PR is released.
+  (`v0.60.1-0.20261220070634-fba1868c1d41`), until that PR is released.
 
 ## [0.9.0] - 2026-12-19
 
