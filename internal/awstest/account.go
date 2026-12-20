@@ -130,6 +130,14 @@ func (a *Account) AddRole(name string, tags map[string]string, created time.Time
 	a.profiles[name] = &fakeProfile{arn: a.ProfileARN(name), tags: clone(tags), created: created, roles: []string{name}}
 }
 
+// AddProfile adds an instance profile holding roles, as someone other than
+// calque might create one for a calque role.
+func (a *Account) AddProfile(name string, tags map[string]string, created time.Time, roles ...string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.profiles[name] = &fakeProfile{arn: a.ProfileARN(name), tags: clone(tags), created: created, roles: roles}
+}
+
 // ProfileARN is the ARN of the instance profile name.
 func (a *Account) ProfileARN(name string) string {
 	return "arn:aws:iam::" + a.ID + ":instance-profile/" + name

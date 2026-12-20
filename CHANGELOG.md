@@ -71,11 +71,32 @@ per [semver.org](https://semver.org/#spec-item-4).
   with no create mapped. It adds `golang.org/x/tools` as a test-only
   dependency.
 
+- **`calquefootprint.NewAccountDeleter`**, for spawn's reaper (calque#229,
+  spore-host/spawn#1657). It is `NewDeleter` without S3 objects: it
+  re-checks and deletes calque's queues, queue grants, instance profiles,
+  roles and `calque-nfs-sg` groups exactly as `NewDeleter` does, never calls
+  `Clients.S3`, and fails a plan row for an S3 object instead of deleting it.
+  The reaper inventories calque without buckets, so no S3 call is reachable
+  from its calque teardown and its role needs no S3 grant for it. S3 objects
+  stay with `calque teardown --bucket`. `NewDeleter` is unchanged.
+
 ### Changed
 
 - `calque teardown`'s `--lease-region` default is now the mark's region,
   `lifecyclemark.ControlRegion`, which is still `us-east-1`. A teardown
   with any other `--lease-region` is not fenced from calque's creators.
+- **The deleters read a resource again right before deleting it**
+  (calque#229). The queue, instance profile, role and `calque-nfs-sg`
+  deleters now repeat their re-check inside `Delete`, before the first
+  change they make: the queue's queued, in-flight and delayed messages and
+  its live workers; the instances in every region using the profile, or the
+  role through any of its profiles, and the queues the role's grants name;
+  the group's network interfaces. What started using a resource since the
+  re-check is refused at the delete (`at the delete: in use: …`) with
+  nothing changed, as spawn's teardown does (spore-host/spawn#1743). This
+  applies to `calque teardown` and to spawn's reaper alike. The re-read
+  cannot see a launch that starts after it; the lease fences that one
+  (#252, above), for users who can write the lifecycle table.
 
 ## [0.8.0] - 2026-12-17
 

@@ -52,13 +52,27 @@
 //
 //	plan, err := footprint.NewPlan(calquefootprint.Tool, calquefootprint.Patterns(), fp.Report.Resources)
 //	res, err := footprint.Execute(ctx, plan, footprint.ModeReap,
-//		calquefootprint.NewDeleter(clients, calquefootprint.DeleterOptions{Regions: regions}), lease)
+//		calquefootprint.NewAccountDeleter(clients, calquefootprint.DeleterOptions{Regions: regions}), lease)
+//
+// NewAccountDeleter is NewDeleter without S3 objects, for a caller that names
+// no buckets: it never calls Clients.S3, and no S3 call is reachable from it,
+// so the reaper's role needs no S3 grant for calque (spawn#1657). A plan row
+// of type AWS::S3::Object fails with it, deleting nothing.
 //
 // Execute refuses, unread, what the plan classes active, and skips what it
 // depends on. The Deleter re-checks every other resource before deleting it,
 // and refuses one that is in use by then (a *footprint.RefusalError wrapping
-// ErrActive): Execute records both refused, with the reason. A re-check that
-// cannot read what may be using a resource fails the step instead. A plan is
-// a snapshot: make a fresh one, since what it classed active stays refused
-// even after it goes idle.
+// ErrActive): Execute records both refused, with the reason. The queue,
+// profile, role and security group deleters read the same things again
+// inside Delete, right before the first change they make: what started using
+// a resource since its re-check (a message, a worker, an instance launched
+// with the profile, a network interface in the group) is refused at the
+// delete, with nothing changed (calque#229). The re-read cannot see a run
+// that starts after it; the lease does: calque's creators mark
+// tool#calque#global before they create (calque#252), so under the
+// teardown's claim they wait and then refuse. That holds for users who can
+// write the lifecycle table; a run by one who cannot is fenced only by these
+// reads. A re-check that cannot read what may be using a resource fails the
+// step instead. A plan is a snapshot: make a fresh one, since what it classed
+// active stays refused even after it goes idle.
 package calquefootprint

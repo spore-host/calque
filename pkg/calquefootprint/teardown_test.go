@@ -436,3 +436,210 @@ func TestStalePlanKeepsWhatItClassedActive(t *testing.T) {
 		t.Errorf("idle queue on a fresh plan: %s", got)
 	}
 }
+
+// NewAccountDeleter is what spawn's reaper reaps calque with (spawn#1657,
+// calque#229): an inventory with no buckets, and Clients with no S3. It
+// deletes what NewDeleter deletes, in the same order, and makes no S3 call.
+func TestAccountDeleterReapsWithoutS3(t *testing.T) {
+	a := seed()
+	c := ClientsFromConfig(a.Config())
+	fp, err := Inventory(context.Background(), c, Options{
+		Account: acct, Regions: []string{"us-east-1", "us-west-2"}, AllRegions: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.S3 = nil // the reaper builds no S3 client
+	plan, err := footprint.NewPlan(Tool, Patterns(), fp.Report.Resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewAccountDeleter(c, DeleterOptions{Regions: []string{"us-east-1", "us-west-2"}, Now: func() time.Time { return now }})
+	if _, ok := d[TypeObject]; ok {
+		t.Fatal("NewAccountDeleter has an S3 object deleter")
+	}
+	res, err := footprint.Execute(context.Background(), plan, footprint.ModeReap, d, localLease(t))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	for _, op := range a.Ops() {
+		if strings.HasPrefix(op, "S3:") {
+			t.Errorf("an S3 call: %q", op)
+		}
+	}
+	for _, want := range []struct{ typ, name string }{
+		{TypeQueue, PoolQueueName("org/idle")}, {TypeQueue, RunQueueName("run1")},
+		{TypeRole, FleetWorkerRole}, {TypeRole, realRun}, {TypeInstanceProfile, realRun}, {TypeSecurityGroup, NFSSecurityGroupName},
+	} {
+		found := false
+		for _, act := range res.Actions {
+			if act.Type == want.typ && act.Name == want.name && act.Outcome == footprint.OutcomeDeleted {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s %s was not deleted", want.typ, want.name)
+		}
+	}
+	if !a.HasQueue("us-east-1", PoolQueueName("org/busy")) || !a.HasRole(PoolWorkerRole) || !a.HasGroup("us-east-1", "sg-0aaa") {
+		t.Error("what is in use was deleted")
+	}
+	if !a.HasObject("b", "runs/r1/artifacts/warmd") {
+		t.Error("an S3 object was deleted")
+	}
+}
+
+// A plan row NewAccountDeleter has no deleter for (an S3 object, from a
+// footprint that named a bucket) fails, and nothing is deleted for it.
+func TestAccountDeleterFailsAnObjectRow(t *testing.T) {
+	a := seed()
+	fp, c := inventory(t, a) // names bucket b
+	c.S3 = nil
+	plan, err := footprint.NewPlan(Tool, Patterns(), fp.Report.Resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewAccountDeleter(c, DeleterOptions{Regions: []string{"us-east-1", "us-west-2"}, Now: func() time.Time { return now }})
+	res, err := footprint.Execute(context.Background(), plan, footprint.ModeReap, d, localLease(t))
+	if err == nil {
+		t.Error("Execute reported no failure for the object rows")
+	}
+	obj := outcome(t, res, TypeObject, "runs/r1/artifacts/warmd")
+	if obj.Outcome != footprint.OutcomeFailed || obj.Err == nil || !strings.Contains(obj.Err.Error(), "no deleter for resource type") {
+		t.Errorf("object row: %s %v; want failed, no deleter", obj.Outcome, obj.Err)
+	}
+	if !a.HasObject("b", "runs/r1/artifacts/warmd") {
+		t.Error("the object was deleted")
+	}
+	for _, op := range a.Ops() {
+		if strings.HasPrefix(op, "S3:") {
+			t.Errorf("an S3 call: %q", op)
+		}
+	}
+}
+
+// afterDescribe runs then after each Describe of the named resource
+// succeeds: what changes in the account between the re-check and the
+// delete.
+type afterDescribe struct {
+	footprint.Deleter
+	typ, name string
+	then      func()
+}
+
+func (w afterDescribe) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
+	live, err := w.Deleter.Describe(ctx, r)
+	if err == nil && r.Type == w.typ && r.Name == w.name {
+		w.then()
+	}
+	return live, err
+}
+
+// Each deleter reads its resource again right before the first change it
+// makes, as its Describe did (calque#229, spawn#1743's rule): what started
+// using it since the re-check is refused at the delete, with nothing
+// changed for it. Without the second read each of these is deleted.
+func TestDeleteRereadsRightBeforeTheDelete(t *testing.T) {
+	e1 := "us-east-1"
+	for _, tc := range []struct {
+		name, typ, res string
+		setup          func(a *awstest.Account) // before the inventory
+		change         func(a *awstest.Account)
+		reason         string
+		present        func(a *awstest.Account) bool
+		forbidden      string // no op may start with this
+	}{{
+		name: "a message on the queue", typ: TypeQueue, res: PoolQueueName("org/idle"),
+		change: func(a *awstest.Account) { a.SetQueueBacklog(e1, PoolQueueName("org/idle"), 3) },
+		reason: "at the delete: in use: 3 message(s) queued or in flight",
+		present: func(a *awstest.Account) bool {
+			return a.HasQueue(e1, PoolQueueName("org/idle"))
+		},
+		forbidden: "SQS:DeleteQueue " + PoolQueueName("org/idle"),
+	}, {
+		name: "a worker on the queue", typ: TypeQueue, res: RunQueueName("run1"),
+		change: func(a *awstest.Account) {
+			a.AddInstance(e1, "i-0new", "pending", map[string]string{tags.ManagedBy: "calque", managedTag: "true", fleetRunTag: "run1"}, "")
+		},
+		reason: "at the delete: in use: 1 live worker(s): i-0new",
+		present: func(a *awstest.Account) bool {
+			return a.HasQueue(e1, RunQueueName("run1"))
+		},
+		forbidden: "SQS:DeleteQueue " + RunQueueName("run1"),
+	}, {
+		name: "an instance launched with the profile", typ: TypeInstanceProfile, res: realRun,
+		change: func(a *awstest.Account) { a.AddInstance("us-west-2", "i-0new", "pending", nil, a.ProfileARN(realRun)) },
+		reason: "at the delete: in use: used by i-0new",
+		present: func(a *awstest.Account) bool {
+			return a.HasProfile(realRun)
+		},
+		forbidden: "IAM:",
+	}, {
+		// Its own profile is deleted before it; a profile someone else put
+		// it in is not, and an instance launched with that one keeps it.
+		name: "an instance launched with another profile holding the role", typ: TypeRole, res: FleetWorkerRole,
+		setup: func(a *awstest.Account) { a.AddProfile("lab-profile", nil, old, FleetWorkerRole) },
+		change: func(a *awstest.Account) {
+			a.AddInstance(e1, "i-0new", "running", nil, a.ProfileARN("lab-profile"))
+		},
+		reason: "at the delete: in use: used through instance profile lab-profile by i-0new",
+		present: func(a *awstest.Account) bool {
+			return a.HasRole(FleetWorkerRole) && a.HasProfile("lab-profile") &&
+				slices.Equal(a.InlinePolicies(FleetWorkerRole), []string{"spawn-scoped-policy", "spored-baseline-policy"})
+		},
+		forbidden: "IAM:DeleteRole " + FleetWorkerRole,
+	}, {
+		name: "a network interface in the group", typ: TypeSecurityGroup, res: NFSSecurityGroupName,
+		change: func(a *awstest.Account) { a.AddENI(e1, "eni-0new", "sg-0bbb") },
+		reason: "at the delete: in use: used by network interface(s) eni-0new",
+		present: func(a *awstest.Account) bool {
+			return a.HasGroup(e1, "sg-0bbb") && slices.Contains(a.Rules(e1, "sg-0ef5"), "ingress:sg-0bbb")
+		},
+		forbidden: "EC2:",
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := seed()
+			if tc.setup != nil {
+				tc.setup(a)
+			}
+			fp, c := inventory(t, a)
+			plan, err := footprint.NewPlan(Tool, Patterns(), fp.Report.Resources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := NewAccountDeleter(c, DeleterOptions{Regions: []string{e1, "us-west-2"}, Now: func() time.Time { return now }})
+			changed := false
+			d[tc.typ] = afterDescribe{Deleter: d[tc.typ], typ: tc.typ, name: tc.res, then: func() {
+				if !changed {
+					changed = true
+					tc.change(a)
+				}
+			}}
+			res, _ := footprint.Execute(context.Background(), plan, footprint.ModeReap, d, localLease(t))
+			if !changed {
+				t.Fatal("the resource was never described")
+			}
+			var got *footprint.Action
+			for i, act := range res.Actions {
+				if act.Type == tc.typ && act.Name == tc.res && (tc.typ != TypeSecurityGroup || strings.HasSuffix(act.ARN, "sg-0bbb")) {
+					got = &res.Actions[i]
+				}
+			}
+			if got == nil {
+				t.Fatalf("no action for %s %s", tc.typ, tc.res)
+			}
+			if got.Outcome != footprint.OutcomeRefused || got.Reason != tc.reason || got.Err != nil {
+				t.Errorf("%s %s: %s %q %v; want refused %q", tc.typ, tc.res, got.Outcome, got.Reason, got.Err, tc.reason)
+			}
+			if !tc.present(a) {
+				t.Error("it was deleted, or partly taken apart")
+			}
+			for _, op := range a.Ops() {
+				if strings.HasPrefix(op, tc.forbidden) && (tc.forbidden != "IAM:" || strings.Contains(op, realRun)) &&
+					(tc.forbidden != "EC2:" || strings.Contains(op, "sg-0bbb")) {
+					t.Errorf("a change after the refusal: %q", op)
+				}
+			}
+		})
+	}
+}
