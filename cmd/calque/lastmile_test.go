@@ -237,7 +237,9 @@ func TestLastMileOff(t *testing.T) {
 }
 
 // The real lastmile.Run over a stale calque teardown: it reports, in the
-// debug log only, and changes nothing.
+// debug log only, and changes nothing. SPORE_LASTMILE=reap too: libs reaps
+// under it since spore-host/libs#79, and calque's last mile runs it as report
+// (lastMileReapEnabled is off), saying so.
 func TestLastMileReportsStaleTeardownOnlyInTheDebugLog(t *testing.T) {
 	for _, mode := range []string{"", "report", "reap"} {
 		t.Run("mode="+mode, func(t *testing.T) {
@@ -264,6 +266,9 @@ func TestLastMileReportsStaleTeardownOnlyInTheDebugLog(t *testing.T) {
 				if !strings.Contains(log, want) {
 					t.Errorf("debug log lacks %q:\n%s", want, log)
 				}
+			}
+			if said := strings.Contains(log, "SPORE_LASTMILE=reap runs as report"); said != (mode == "reap") {
+				t.Errorf("said reap runs as report: %v\n%s", said, log)
 			}
 			if n := w.writes() - before; n != 0 {
 				t.Errorf("%d lifecycle write(s) in report mode", n)
@@ -451,8 +456,8 @@ func TestLastMileOptionsWiring(t *testing.T) {
 	if got.FullVisibility || got.Activity != nil {
 		t.Error("FullVisibility set: calque's backstop owns its idleness")
 	}
-	if got.Mode != lastmile.ModeReap {
-		t.Errorf("mode %q, want SPORE_LASTMILE's (lastmile runs reap as report until libs#79)", got.Mode)
+	if got.Mode != lastmile.ModeReport {
+		t.Errorf("mode %q under SPORE_LASTMILE=reap, want report: calque's last mile does not reap (lastMileReapEnabled)", got.Mode)
 	}
 	if got.Budget < lastMileMinBudget || got.Budget > lastMileWait {
 		t.Errorf("budget %s, want within [%s, %s]", got.Budget, lastMileMinBudget, lastMileWait)
@@ -529,5 +534,33 @@ func TestLastMilePlannerStopsAtItsShare(t *testing.T) {
 	rep, err := p.footprint(context.Background())
 	if err != nil || rep.Tool != tags.ToolCalque || rep.Account != fpAcct || len(rep.Resources) != 3 {
 		t.Fatalf("footprint: %v, %+v", err, rep)
+	}
+}
+
+// The reap switch (spore-host/libs#79) is off: SPORE_LASTMILE=reap runs as
+// report. Switched on, it would pass reap to lastmile, whose gate would
+// still claim nothing of calque's: its Deleter has no probes.
+func TestLastMileReapIsSwitchedOff(t *testing.T) {
+	if lastMileReapEnabled || defaultLastMileEnv().reap {
+		t.Fatal("calque's last mile reaps under SPORE_LASTMILE=reap")
+	}
+	t.Setenv(lastmile.EnvVar, "reap")
+	w := newLMWorld(t)
+	env := w.env()
+	env.reap = true
+	var got lastmile.Options
+	env.run = func(_ context.Context, o lastmile.Options) lastmile.Result {
+		got = o
+		return lastmile.Result{}
+	}
+	realMain([]string{"pool", "list"}, env, w.command(0))
+	if got.Mode != lastmile.ModeReap {
+		t.Errorf("switched on: mode %q, want reap", got.Mode)
+	}
+	if strings.Contains(w.logText(), "runs as report") {
+		t.Errorf("switched on, reap was turned down:\n%s", w.logText())
+	}
+	if err := footprint.CanDelete(context.Background(), got.Deleter, footprint.Resource{}); !errors.Is(err, footprint.ErrNoProbe) {
+		t.Errorf("the Deleter probes (%v): lastmile could claim a calque teardown", err)
 	}
 }

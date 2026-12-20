@@ -3,7 +3,9 @@
 // whether a calque teardown in this account was left half-done, and says what
 // it would do about it. Report mode only: it deletes nothing and writes
 // nothing to the lifecycle table, and calque's Deleter here refuses Delete
-// outright.
+// outright. SPORE_LASTMILE=reap reports too (lastMileReapEnabled): libs
+// reaps under it since spore-host/libs#79, and calque's last mile is not
+// ready to.
 //
 // It is background hygiene, never part of the command:
 //
@@ -53,6 +55,22 @@ const (
 	lastMileOwner = "calque-lastmile"
 )
 
+// lastMileReapEnabled is the switch that would let calque's last mile reap
+// (spore-host/libs#79). It is off. Since libs#79, libs/lastmile reaps under
+// SPORE_LASTMILE=reap, a variable every spore.host tool reads. calque's last
+// mile is not ready for that:
+//
+//   - its Deleter has no permission probes (footprint.Prober), so lastmile
+//     would claim no calque teardown;
+//   - its footprint does not fit the few seconds it has, so lastmile could
+//     not plan one either;
+//   - it would still close an empty spore-host-lifecycle table, a write this
+//     file says the last mile never makes.
+//
+// So while it is off, SPORE_LASTMILE=reap runs as report, and the debug log
+// says so.
+const lastMileReapEnabled = false
+
 // lastMileCommands says, for each calque command, whether the last mile runs
 // after it, and why not. An unknown command (a usage error) never runs it.
 var lastMileCommands = map[string]struct {
@@ -93,6 +111,9 @@ func lastMileApplies(args []string) (bool, string) {
 type lastMileEnv struct {
 	// mode is lastmile.ModeFromEnv.
 	mode func() lastmile.Mode
+	// reap lets mode's reap through: lastMileReapEnabled. Otherwise reap
+	// runs as report.
+	reap bool
 	// loadAWS loads the AWS config the last mile uses. Its region is
 	// defaultLeaseRegion.
 	loadAWS func(ctx context.Context) (aws.Config, error)
@@ -134,6 +155,7 @@ func defaultLastMileEnv() lastMileEnv {
 	}
 	return lastMileEnv{
 		mode: lastmile.ModeFromEnv,
+		reap: lastMileReapEnabled,
 		loadAWS: func(ctx context.Context) (aws.Config, error) {
 			// No SDK logger: the last mile must stay silent. No retries: a
 			// call that fails skips the check (it is due again next
@@ -173,6 +195,10 @@ func startLastMile(args []string, env lastMileEnv) (finish func()) {
 	if mode == lastmile.ModeOff {
 		safeDebugf(env.debugf, "lastmile: skipped: %s=off", lastmile.EnvVar)
 		return finish
+	}
+	if mode == lastmile.ModeReap && !env.reap {
+		safeDebugf(env.debugf, "lastmile: %s=reap runs as report: calque's last mile does not reap (spore-host/libs#79)", lastmile.EnvVar)
+		mode = lastmile.ModeReport
 	}
 
 	type lookup struct {
@@ -382,7 +408,9 @@ func timeLimited(ctx context.Context, err error) error {
 }
 
 // lastMileDeleter re-checks resources with calque's Deleter, until planBy.
-// It never deletes: the last mile is report mode only.
+// It never deletes: the last mile is report mode only. It is no
+// footprint.Prober either, so a reap-mode lastmile would claim nothing with
+// it.
 type lastMileDeleter struct{ p *lastMilePlanner }
 
 func (d lastMileDeleter) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
