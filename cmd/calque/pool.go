@@ -86,7 +86,7 @@ func poolCreateCmd(args []string) error {
 	// The queue must exist before any worker boots and tries to OpenPoolQueue it
 	// (mirrors spawn pool create's own create-queue-before-provision ordering).
 	sqsClient := sqs.NewFromConfig(client.Config())
-	if _, err := calpool.CreatePoolQueue(ctx, sqsClient, *model, defaultVisibilityTimeout); err != nil {
+	if _, err := calpool.CreatePoolQueue(ctx, client.Config(), sqsClient, *model, defaultVisibilityTimeout); err != nil {
 		return fmt.Errorf("create pool queue for model %q: %w", *model, err)
 	}
 

@@ -3,6 +3,8 @@ package pool
 import (
 	"context"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 // ---- CreateRunQueue/OpenRunQueue/DeleteRunQueueIfExists (calque#145) -------
@@ -20,7 +22,7 @@ func TestCreateRunQueue_ThenOpenRunQueueResolvesSameQueue(t *testing.T) {
 	sqsc := newFakeSQS()
 	ctx := context.Background()
 
-	created, err := CreateRunQueue(ctx, sqsc, "run-1", 900)
+	created, err := CreateRunQueue(ctx, aws.Config{}, sqsc, "run-1", 900)
 	if err != nil {
 		t.Fatalf("CreateRunQueue: %v", err)
 	}
@@ -55,7 +57,7 @@ func TestDeleteRunQueueIfExists_DeletesALiveQueue(t *testing.T) {
 	sqsc := newFakeSQS()
 	ctx := context.Background()
 
-	if _, err := CreateRunQueue(ctx, sqsc, "run-2", 900); err != nil {
+	if _, err := CreateRunQueue(ctx, aws.Config{}, sqsc, "run-2", 900); err != nil {
 		t.Fatalf("CreateRunQueue: %v", err)
 	}
 	if err := DeleteRunQueueIfExists(ctx, sqsc, "run-2"); err != nil {

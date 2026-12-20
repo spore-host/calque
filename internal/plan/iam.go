@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 
 	"github.com/spore-host/calque/internal/calquetags"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 )
@@ -108,7 +109,14 @@ func RealRunPolicy(account, region, bucket string, extraBuckets []string) string
 // only when it CREATES the role, so a role an older calque made is brought up
 // to date afterwards, on every call (calquetags.EnsureRoleTags); a failure to
 // tag is a warning, not a failed run.
+//
+// calque#252: it first marks calque's lifecycle lease with the client's
+// config (lifecyclemark.Mark), and creates nothing while a teardown is
+// running, since the teardown may delete the role and profile.
 func RealRunInstanceProfile(ctx context.Context, client *spawnaws.Client, region, bucket string, extraBuckets ...string) (string, error) {
+	if err := lifecyclemark.Mark(ctx, client.Config()); err != nil { // before the role and profile (calque#252)
+		return "", fmt.Errorf("set up real-run IAM instance profile: %w", err)
+	}
 	account, err := client.GetAccountID(ctx)
 	if err != nil {
 		return "", fmt.Errorf("resolve account id: %w", err)

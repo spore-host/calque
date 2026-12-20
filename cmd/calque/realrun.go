@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/efs"
@@ -21,6 +22,7 @@ import (
 	"github.com/spore-host/calque/internal/image"
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/internal/measure"
 	"github.com/spore-host/calque/internal/plan"
 	warm "github.com/spore-host/calque/worker/warm-runner"
@@ -174,6 +176,12 @@ func realRun(o realOpts) (err error) {
 
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(o.region))
 	if err != nil {
+		return err
+	}
+	// calque#252: mark calque's lifecycle lease before this run's first
+	// create (its S3 staging, IAM role, security group or instance). While a
+	// teardown is running nothing is created: it may delete what this makes.
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil {
 		return err
 	}
 	s3c, err := calexec.NewS3ClientForBucket(ctx, o.bucket, o.region)
@@ -448,7 +456,7 @@ func realRun(o realOpts) (err error) {
 	// has coverage, error out) the placements the acquirer sweeps. A script
 	// with no NetworkFileSystems (the vast majority) leaves places
 	// unchanged and returns no lines/security groups.
-	nfsMountLines, nfsSecurityGroupIDs, narrowedPlaces, err := networkFileSystemSpecsForApp(ctx, efs.NewFromConfig(cfg), ec2.NewFromConfig(cfg), app, o.region, places, rep)
+	nfsMountLines, nfsSecurityGroupIDs, narrowedPlaces, err := networkFileSystemSpecsForApp(ctx, cfg, app, o.region, places, rep)
 	if err != nil {
 		return fmt.Errorf("resolve network_file_systems: %w", err)
 	}
@@ -628,11 +636,15 @@ func volumeSpecsForApp(app ir.App, bucket string, rep *leak.Report) (sync, commi
 // land in would let the mount succeed), never a silent full-open sweep. A
 // script with no NetworkFileSystems (the vast majority) returns (nil, nil,
 // places, nil) — the SAME places slice the caller already had, unchanged.
-func networkFileSystemSpecsForApp(ctx context.Context, efsClient *efs.Client, ec2Client *ec2.Client, app ir.App, region string, places []plan.Placement, rep *leak.Report) (lines []string, securityGroupIDs []string, narrowed []plan.Placement, err error) {
+//
+// cfg is the run's AWS config: the EFS and EC2 calls are made with it, and
+// EnsureNFSSecurityGroup marks calque's lifecycle lease with it (calque#252).
+func networkFileSystemSpecsForApp(ctx context.Context, cfg aws.Config, app ir.App, region string, places []plan.Placement, rep *leak.Report) (lines []string, securityGroupIDs []string, narrowed []plan.Placement, err error) {
 	mounts := plan.ResolveNetworkFileSystems(app, rep)
 	if len(mounts) == 0 {
 		return nil, nil, places, nil
 	}
+	efsClient, ec2Client := efs.NewFromConfig(cfg), ec2.NewFromConfig(cfg)
 
 	azs := make([]string, 0, len(places))
 	seenAZ := map[string]bool{}
@@ -698,7 +710,7 @@ func networkFileSystemSpecsForApp(ctx context.Context, efsClient *efs.Client, ec
 	if verr != nil {
 		return nil, nil, nil, fmt.Errorf("resolve default VPC for NFS security group: %w", verr)
 	}
-	sgID, serr := plan.EnsureNFSSecurityGroup(ctx, ec2Client, vpcID)
+	sgID, serr := plan.EnsureNFSSecurityGroup(ctx, cfg, vpcID)
 	if serr != nil {
 		return nil, nil, nil, fmt.Errorf("ensure NFS security group: %w", serr)
 	}

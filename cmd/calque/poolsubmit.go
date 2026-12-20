@@ -23,6 +23,7 @@ import (
 	"github.com/spore-host/calque/internal/cost"
 	calexec "github.com/spore-host/calque/internal/exec"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/internal/measure"
 	calpool "github.com/spore-host/calque/internal/pool"
 	warm "github.com/spore-host/calque/worker/warm-runner"
@@ -47,6 +48,12 @@ func realRunViaPool(o realOpts) error {
 	if err != nil {
 		return err
 	}
+	// calque#252: mark calque's lifecycle lease before this run's first
+	// create (its manifest, then its claim). While a teardown is running
+	// nothing is written or submitted: it may be deleting the pool's queue.
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil {
+		return err
+	}
 	s3c, err := calexec.NewS3ClientForBucket(ctx, o.bucket, o.region)
 	if err != nil {
 		return fmt.Errorf("s3 client for bucket %q: %w", o.bucket, err)
@@ -68,7 +75,7 @@ func realRunViaPool(o realOpts) error {
 		return fmt.Errorf("open pool queue for model %q (has `calque pool create --model %s` been run?): %w", o.model, o.model, err)
 	}
 	manifestURI := fmt.Sprintf("s3://%s/%s", layout.Bucket, layout.ManifestKey)
-	if err := q.Submit(ctx, calpool.ClaimRef{RunID: o.runID, Model: o.model, ManifestURI: manifestURI}); err != nil {
+	if err := q.Submit(ctx, cfg, calpool.ClaimRef{RunID: o.runID, Model: o.model, ManifestURI: manifestURI}); err != nil {
 		return fmt.Errorf("submit claim to pool %q: %w", o.model, err)
 	}
 	fmt.Printf("[2/4] submitted claim %s to pool %q\n", o.runID, o.model)

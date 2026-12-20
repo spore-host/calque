@@ -116,7 +116,7 @@ func TestEnsureNFSSecurityGroup_TaggedAtCreate(t *testing.T) {
 	cfg := awstest.Config(awstest.Services{"EC2": e.handle})
 	tagtest.New(t, tags.ToolCalque).Install(&cfg)
 
-	id, err := EnsureNFSSecurityGroup(context.Background(), ec2.NewFromConfig(cfg), "vpc-1")
+	id, err := EnsureNFSSecurityGroup(context.Background(), cfg, "vpc-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestEnsureNFSSecurityGroup_TagsAnOlderGroup(t *testing.T) {
 	cfg := awstest.Config(awstest.Services{"EC2": e.handle})
 	tagtest.New(t, tags.ToolCalque).Install(&cfg)
 
-	id, err := EnsureNFSSecurityGroup(context.Background(), ec2.NewFromConfig(cfg), "vpc-1")
+	id, err := EnsureNFSSecurityGroup(context.Background(), cfg, "vpc-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestEnsureNFSSecurityGroup_TagsAnOlderGroup(t *testing.T) {
 	// Already tagged: nothing more to write.
 	e.existing.Tags = ec2tags.FromMap(NFSSecurityGroupTags("vpc-1", t0Plan))
 	e.tagged = nil
-	if _, err := EnsureNFSSecurityGroup(context.Background(), ec2.NewFromConfig(cfg), "vpc-1"); err != nil {
+	if _, err := EnsureNFSSecurityGroup(context.Background(), cfg, "vpc-1"); err != nil {
 		t.Fatal(err)
 	}
 	if len(e.tagged) != 0 {
@@ -177,7 +177,7 @@ func TestEnsureNFSSecurityGroup_TagFailureIsAWarning(t *testing.T) {
 		}
 		return e.handle(op, in)
 	}})
-	if id, err := EnsureNFSSecurityGroup(context.Background(), ec2.NewFromConfig(cfg), "vpc-1"); err != nil || id != "sg-old" {
+	if id, err := EnsureNFSSecurityGroup(context.Background(), cfg, "vpc-1"); err != nil || id != "sg-old" {
 		t.Fatalf("EnsureNFSSecurityGroup = %q, %v; want sg-old, nil", id, err)
 	}
 	if !strings.Contains(warn.String(), "ec2:CreateTags") {

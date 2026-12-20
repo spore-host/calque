@@ -13,7 +13,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	"github.com/aws/aws-sdk-go-v2/service/efs"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/spore-host/lagotto/pkg/failure"
@@ -23,6 +22,7 @@ import (
 	calexec "github.com/spore-host/calque/internal/exec"
 	"github.com/spore-host/calque/internal/gpu"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/internal/measure"
 	"github.com/spore-host/calque/internal/plan"
 	calpool "github.com/spore-host/calque/internal/pool"
@@ -63,6 +63,12 @@ func fleetRun(o realOpts, shards int) (err error) {
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(o.region))
 	if err != nil {
+		return err
+	}
+	// calque#252: mark calque's lifecycle lease before this run's first
+	// create (its S3 staging, IAM role, security group or instance). While a
+	// teardown is running nothing is created: it may delete what this makes.
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil {
 		return err
 	}
 	s3c, err := calexec.NewS3ClientForBucket(ctx, o.bucket, o.region)
@@ -157,7 +163,7 @@ func fleetRun(o realOpts, shards int) (err error) {
 	// single-instance wiring. A script with no NetworkFileSystems (the vast
 	// majority) leaves places unchanged and returns no lines/security
 	// groups.
-	fleetNFSMountLines, fleetNFSSecurityGroupIDs, narrowedFleetPlaces, err := networkFileSystemSpecsForApp(ctx, efs.NewFromConfig(cfg), ec2c, app, o.region, places, rep)
+	fleetNFSMountLines, fleetNFSSecurityGroupIDs, narrowedFleetPlaces, err := networkFileSystemSpecsForApp(ctx, cfg, app, o.region, places, rep)
 	if err != nil {
 		return fmt.Errorf("resolve network_file_systems: %w", err)
 	}
@@ -203,7 +209,7 @@ func fleetRun(o realOpts, shards int) (err error) {
 	// The queue must exist before any worker boots and tries to OpenRunQueue
 	// it — mirrors calque pool create's own create-queue-before-provision
 	// ordering (cmd/calque/pool.go's poolCreateCmd).
-	if _, err := calpool.CreateRunQueue(ctx, sqsClient, o.runID, defaultVisibilityTimeout); err != nil {
+	if _, err := calpool.CreateRunQueue(ctx, cfg, sqsClient, o.runID, defaultVisibilityTimeout); err != nil {
 		return fmt.Errorf("create run queue: %w", err)
 	}
 	fleetCfg := calpool.FleetCreateConfig{
@@ -308,7 +314,7 @@ func fleetRun(o realOpts, shards int) (err error) {
 		// poolsubmit.go-style field name) would silently drop every claim:
 		// Worker.runOne's affinity check (ref.Model != w.Config.Model) acks
 		// and discards a mismatched claim rather than running it.
-		if err := q.Submit(ctx, calpool.ClaimRef{RunID: o.runID, Model: o.runID, ManifestURI: manifestURI}); err != nil {
+		if err := q.Submit(ctx, cfg, calpool.ClaimRef{RunID: o.runID, Model: o.runID, ManifestURI: manifestURI}); err != nil {
 			shardErrs[i] = fmt.Errorf("shard %d submit claim: %w", shs[i].ID, err)
 			continue
 		}
@@ -373,7 +379,7 @@ func fleetRun(o realOpts, shards int) (err error) {
 			continue
 		}
 		manifestURI := fmt.Sprintf("s3://%s/%s", o.bucket, sub.ManifestKey)
-		if werr := q.Submit(ctx, calpool.ClaimRef{RunID: o.runID, Model: o.runID, ManifestURI: manifestURI}); werr != nil {
+		if werr := q.Submit(ctx, cfg, calpool.ClaimRef{RunID: o.runID, Model: o.runID, ManifestURI: manifestURI}); werr != nil {
 			shardErrs[i] = fmt.Errorf("shard %d item-redrive submit claim: %w", shs[i].ID, werr)
 			continue
 		}

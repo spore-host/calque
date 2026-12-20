@@ -15,6 +15,7 @@ import (
 	"github.com/spore-host/calque/internal/cost"
 	calexec "github.com/spore-host/calque/internal/exec"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/internal/measure"
 	"github.com/spore-host/calque/internal/plan"
 )
@@ -71,6 +72,12 @@ func runRamp(o rampOpts) (err error) {
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(o.region))
 	if err != nil {
+		return err
+	}
+	// calque#252: mark calque's lifecycle lease before this run's first
+	// create (its S3 staging, IAM role, security group or instance). While a
+	// teardown is running nothing is created: it may delete what this makes.
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil {
 		return err
 	}
 	// S3 client targets the BUCKET's region (may differ from compute --region);

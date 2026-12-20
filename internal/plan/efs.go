@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/efs"
@@ -18,6 +19,7 @@ import (
 	"github.com/spore-host/calque/internal/calquetags"
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 )
 
@@ -245,7 +247,16 @@ const nfsSecurityGroupName = calquefootprint.NFSSecurityGroupName
 // group found instead of created, e.g. one an older calque made untagged, has
 // its tags brought up to date with CreateTags; failing that is a warning,
 // since the group still works.
-func EnsureNFSSecurityGroup(ctx context.Context, ec2Client *ec2.Client, vpcID string) (string, error) {
+//
+// calque#252: cfg is the account's AWS config. The group's EC2 calls are
+// made with it, after calque's lifecycle lease is marked with it
+// (lifecyclemark.Mark): while a teardown is running nothing is created, or
+// found and handed to a launch, since the teardown may delete the group.
+func EnsureNFSSecurityGroup(ctx context.Context, cfg aws.Config, vpcID string) (string, error) {
+	if err := lifecyclemark.Mark(ctx, cfg); err != nil { // before the group (calque#252)
+		return "", fmt.Errorf("ensure NFS security group: %w", err)
+	}
+	ec2Client := ec2.NewFromConfig(cfg)
 	want := NFSSecurityGroupTags(vpcID, time.Now())
 	if sg, err := findNFSSecurityGroup(ctx, ec2Client, vpcID); err == nil && sg.id != "" {
 		convergeSGTags(ctx, ec2Client, sg, want)

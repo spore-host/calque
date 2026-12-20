@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 
 	"github.com/spore-host/calque/internal/calquetags"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/cohort"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/launcher"
@@ -124,6 +125,11 @@ type CreateConfig struct {
 // `warmd pool` bootstrap instead of spawn's `spored pool-worker`, and
 // otherwise reuses the exact partial-cohort/best-effort provisioning shape
 // spawn's own `pool create` uses for its fungible CPU workers.
+//
+// calque#252: before anything else touches AWS it marks calque's lifecycle
+// lease (lifecyclemark.Mark), and provisions nothing while a teardown is
+// running: the teardown may delete the worker role, its profile or this
+// pool's grant while the workers are launched onto them.
 func ProvisionWorkers(ctx context.Context, client *spawnaws.Client, cfg CreateConfig) error {
 	if cfg.Workers < 1 {
 		return fmt.Errorf("pool: Workers must be >= 1")
@@ -134,6 +140,9 @@ func ProvisionWorkers(ctx context.Context, client *spawnaws.Client, cfg CreateCo
 	}
 	if mv > cfg.Workers {
 		mv = cfg.Workers
+	}
+	if err := lifecyclemark.Mark(ctx, client.Config()); err != nil { // before the role, the grant and the workers (calque#252)
+		return err
 	}
 
 	ami := cfg.AMI
@@ -295,9 +304,15 @@ func currentWorkerCount(ctx context.Context, obs *taskcohort.Observer, model str
 // best-effort/eventual philosophy (ask for N, accept whichever came up) rather
 // than treating a partial scale-up as an outright failure. The pool's
 // pre-existing workers are untouched either way — this call only ever adds.
+//
+// calque#252: like ProvisionWorkers it marks calque's lifecycle lease first,
+// and adds no worker while a teardown is running.
 func ScaleWorkers(ctx context.Context, client *spawnaws.Client, cfg CreateConfig, addWorkers int) error {
 	if addWorkers < 1 {
 		return fmt.Errorf("pool: addWorkers must be >= 1")
+	}
+	if err := lifecyclemark.Mark(ctx, client.Config()); err != nil { // before the grant and the new workers (calque#252)
+		return err
 	}
 
 	ami := cfg.AMI

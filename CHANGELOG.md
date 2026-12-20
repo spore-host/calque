@@ -9,6 +9,74 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Added
+
+- **calque marks its lifecycle lease before it creates anything** (#252,
+  part of leave-no-trace spore-host/spore-host#752). calque marks itself
+  active before a command does any of these:
+  - creates a queue, an IAM role, instance profile or queue grant, the NFS
+    security group, S3 staging or an instance;
+  - submits work to a pool.
+
+  The mark goes to calque's one lease item, `tool#calque#global`, in the
+  `spore-host-lifecycle` table in `us-east-1`. `calque teardown` and the
+  last mile read that item, and a spore.host reaper claims it. So a
+  teardown can no longer judge calque idle and delete what a run is still
+  setting up.
+
+  The marks are in `smoke`, `real` (with `--shards` and `--pool` too),
+  `ramp`, `pool create`, `pool scale`, `ami bake`, `spawn-run` and
+  `gpuprobe`. The creators under them mark too (`internal/pool`,
+  `internal/plan`). `warmd` does not mark: it only writes results and
+  summaries, which no teardown deletes.
+
+  While a teardown holds the lease, a command waits up to 10 minutes for
+  it, and says so after 30 s. It then stops before its first create, with
+  an error saying a teardown is running and to try again once it has
+  finished.
+
+  Every other failure to mark is silent: no permission, throttling, or an
+  unreachable table. It is logged once under `CALQUE_DEBUG=1`, and the
+  command goes on as before. Caching works like this:
+  - a success lasts an hour per process;
+  - a refused table is not asked again in that process;
+  - an unreachable table is not asked again for 10 minutes. Each call to
+    the table is bounded at 5 s.
+
+  There is no mark in GovCloud, China, or the spore.host infrastructure
+  account. The behaviour lives in `internal/lifecyclemark`, a port of
+  spawn's `pkg/lifecyclemark`.
+
+- **The mark needs new IAM:** `dynamodb:ConditionCheckItem`,
+  `dynamodb:UpdateItem`, `dynamodb:PutItem`, `dynamodb:DeleteItem`,
+  `dynamodb:DescribeTable`, `dynamodb:CreateTable` and
+  `dynamodb:TagResource` on
+  `arn:aws:dynamodb:us-east-1:ACCOUNT:table/spore-host-lifecycle`. spawn's
+  `spore-host/spawn-user-lifecycle` policy, which `spawn setup-account`
+  creates, grants all of them. Without them calque works as before, but
+  unfenced. See the IAM section of the getting-started guide.
+
+- **A coverage gate, `internal/markcoverage`.** It loads every calque
+  command with go/packages, then builds SSA and a call graph (RTA, then
+  VTA). It fails when a path from a `main` reaches one of these calls with
+  no `lifecyclemark.Mark` call dominating it:
+  - SQS `CreateQueue` or `SendMessage`;
+  - IAM `CreateRole`, `CreateInstanceProfile`, `AddRoleToInstanceProfile`
+    or `PutRolePolicy`;
+  - EC2 `CreateSecurityGroup` or `RunInstances`;
+  - S3 `PutObject`.
+
+  Creates inside spawn's and lagotto's launch paths count. The gate also
+  fails on a Mark whose error is dropped, and on a footprint resource type
+  with no create mapped. It adds `golang.org/x/tools` as a test-only
+  dependency.
+
+### Changed
+
+- `calque teardown`'s `--lease-region` default is now the mark's region,
+  `lifecyclemark.ControlRegion`, which is still `us-east-1`. A teardown
+  with any other `--lease-region` is not fenced from calque's creators.
+
 ## [0.8.0] - 2026-12-17
 
 ### Security
