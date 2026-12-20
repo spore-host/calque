@@ -404,7 +404,7 @@ is when a leftover would show.
 
 | Variable | Effect |
 |---|---|
-| `SPORE_LASTMILE` | `off` turns the last mile off. `report` (also unset or unknown) reports. `reap` is reserved for libs#79 and runs as `report` for now. |
+| `SPORE_LASTMILE` | `off` turns the last mile off. `report` (also unset or unknown) reports. `reap` runs as `report` and says so in the debug log: calque's last mile does not reap (spore-host/libs#79). Other spore.host tools may reap under it. |
 | `CALQUE_DEBUG` | Any value but empty, `0`, `false`, `no` or `off` prints the last mile's findings and its one-line summary to stderr, prefixed `debug:`. |
 
 Without `dynamodb:GetItem` and `dynamodb:Scan` on that table it skips

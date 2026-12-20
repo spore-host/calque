@@ -9,6 +9,23 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Changed
+
+- **`SPORE_LASTMILE=reap` still only reports in calque** (spore-host/libs#79).
+  From spore-host/libs#106 on, libs' last mile really reaps under
+  `SPORE_LASTMILE=reap`, and every spore.host tool reads that variable.
+  calque's last mile is not ready to reap:
+  - its deleter cannot check its permissions first, so it would claim no
+    calque teardown;
+  - its footprint does not fit its few seconds;
+  - it would still close an empty `spore-host-lifecycle` table, a write
+    calque says its last mile never makes.
+
+  So calque runs `reap` as `report`, behind a switch that is off
+  (`lastMileReapEnabled`), and says so under `CALQUE_DEBUG`.
+- Requires spore-host/libs at the pseudo-version of spore-host/libs#106
+  (`v0.60.1-0.20261220061754-db61838ba2d5`), until that PR is released.
+
 ## [0.9.0] - 2026-12-19
 
 ### Added
