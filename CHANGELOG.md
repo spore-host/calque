@@ -9,6 +9,8 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-20
+
 ### Changed
 
 - **`SPORE_LASTMILE=reap` still only reports in calque** (spore-host/libs#79).
