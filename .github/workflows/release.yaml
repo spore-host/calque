@@ -35,7 +35,7 @@ jobs:
       # invokes `cosign sign-blob --bundle` over checksums.txt using this
       # job's OIDC identity) -- matches spawn/truffle/lagotto's convention.
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Full local verification gate before a tag ever reaches GoReleaser --
       # a release push may land on a commit ci.yml hasn't finished checking
