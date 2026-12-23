@@ -9,6 +9,18 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Changed
+
+- **`calque teardown --lease-region` accepts only the partition's control
+  region** (#254): `us-east-1`, or `us-gov-west-1` in GovCloud. calque's
+  creators mark its lease in the control region only, so a teardown that
+  claimed the lease in any other region's table was fenced from no calque
+  run. Any other value is now refused before anything is read or claimed,
+  with an error that names the region to use. The default is unchanged
+  (`us-east-1`). calque's creators still mark nothing outside the `aws`
+  partition, so a GovCloud teardown is not fenced by them either. New in
+  `internal/lifecyclemark`: `ControlRegionFor` and `GovCloudControlRegion`.
+
 ## [0.9.1] - 2026-12-20
 
 ### Changed

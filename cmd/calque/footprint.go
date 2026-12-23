@@ -170,6 +170,8 @@ type teardownOpts struct {
 // defaultLeaseRegion is where calque keeps its one lifecycle item (scope
 // global): the --lease-region default, where the last mile looks, and where
 // every creator marks it before creating (internal/lifecyclemark, calque#252).
+// --lease-region accepts only it, or GovCloud's control region in GovCloud
+// (checkLeaseRegion).
 const defaultLeaseRegion = lifecyclemark.ControlRegion
 
 // noLeaseFlag is hidden from --help: it is a last resort, not an option.
@@ -181,7 +183,8 @@ func parseTeardownArgs(args []string) (teardownOpts, error) {
 	mode := fs.String("mode", string(footprint.ModeReport), "report (say what would be deleted) or reap (delete it)")
 	yes := fs.Bool("yes", false, "required with --mode reap")
 	noLease := fs.Bool(noLeaseFlag, false, "reap without the shared-account teardown lease")
-	leaseRegion := fs.String("lease-region", defaultLeaseRegion, "region of the spore-host-lifecycle table holding calque's account-wide teardown lease")
+	leaseRegion := fs.String("lease-region", defaultLeaseRegion, "region of the spore-host-lifecycle table holding calque's account-wide teardown lease: "+
+		"the partition's control region, "+lifecyclemark.ControlRegion+" ("+lifecyclemark.GovCloudControlRegion+" in GovCloud); any other is refused")
 	out := fs.String("o", "table", "output: table or json")
 	fs.Usage = func() {
 		_, _ = fmt.Fprintln(fs.Output(), "usage: calque teardown --plan <file|-> [--mode report|reap] [--yes] [--lease-region R] [-o table|json]")
@@ -206,7 +209,32 @@ func parseTeardownArgs(args []string) (teardownOpts, error) {
 	case fs.NArg() > 0:
 		return o, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
+	if err := checkLeaseRegion(o.leaseRegion); err != nil {
+		return o, err
+	}
 	return o, nil
+}
+
+// checkLeaseRegion refuses a --lease-region other than its partition's
+// control region (calque#254): us-east-1 in the aws partition, us-gov-west-1
+// in aws-us-gov (lifecyclemark.ControlRegionFor). calque's creators mark its
+// lease item in the control region only, so a teardown that claimed its
+// lease in another region's table would be fenced from no calque run.
+func checkLeaseRegion(region string) error {
+	want, ok := lifecyclemark.ControlRegionFor(region)
+	switch {
+	case !ok:
+		return fmt.Errorf("--lease-region %q: calque keeps its teardown lease in its partition's control region, %s in aws or %s in aws-us-gov, "+
+			"and %q is a region of neither partition", region, lifecyclemark.ControlRegion, lifecyclemark.GovCloudControlRegion, region)
+	case region != want:
+		use := "--lease-region " + want
+		if want == defaultLeaseRegion {
+			use += ", or leave the flag out"
+		}
+		return fmt.Errorf("--lease-region %q: calque keeps its teardown lease in its partition's control region, %s, where its creators mark it; "+
+			"a lease claimed in %s would not stop a calque run from creating while this teardown deletes. Use %s", region, want, region, use)
+	}
+	return nil
 }
 
 // teardownEnv is what runTeardown needs from outside: AWS, the lease table's

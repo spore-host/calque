@@ -27,7 +27,8 @@
 //   - `calque teardown --mode reap` claims tool#calque#global in
 //     --lease-region (us-east-1 by default) and, under that one lease,
 //     deletes calque's resources in every region: its SQS queues and
-//     calque-nfs-sg as well as its IAM roles.
+//     calque-nfs-sg as well as its IAM roles. --lease-region must be its
+//     partition's control region (ControlRegionFor, calque#254).
 //   - spawn's reaper (spawn#1760) claims the same item in us-east-1 for
 //     calque's turn.
 //   - The last mile (cmd/calque lastmile.go) reads only us-east-1, and
@@ -38,8 +39,12 @@
 // region calque ran in that no teardown could ever close: its item is never
 // finished, so CloseTableIfEmpty always finds the table in use.
 //
-// A teardown run with a non-default --lease-region holds its lease in that
-// region's table, which these marks do not touch: it is not fenced by them.
+// A lease held in any other region's table would not be fenced by these
+// marks, so `calque teardown` refuses a --lease-region other than its
+// partition's control region (calque#254): ControlRegion in the aws
+// partition, GovCloudControlRegion in aws-us-gov. In GovCloud nothing is
+// marked today (below), so a teardown there is fenced by no mark either; it
+// is accepted because that is where the partition's item belongs.
 //
 // # A create fails because of the lease only while a teardown runs
 //
@@ -125,6 +130,29 @@ const ScopeGlobal = lifecycle.ScopeGlobal
 // item: `calque teardown`'s --lease-region default, the last mile's region,
 // and where spawn's reaper reads calque's lease.
 const ControlRegion = "us-east-1"
+
+// GovCloudControlRegion is the aws-us-gov partition's control region: the
+// one --lease-region `calque teardown` accepts there (ControlRegionFor).
+const GovCloudControlRegion = "us-gov-west-1"
+
+// govCloudRegion is the aws-us-gov partition's region pattern, as the SDK's
+// endpoint rules give it.
+var govCloudRegion = regexp.MustCompile(`^us-gov-\w+-\d+$`)
+
+// ControlRegionFor is the control region of region's partition, the region
+// whose lifecycle table holds ScopeGlobal's item there: ControlRegion for a
+// region of the aws partition, GovCloudControlRegion for one of aws-us-gov.
+// It reports false for any other partition (China, the ISO partitions, the
+// European Sovereign Cloud) and for a name no partition's pattern matches.
+func ControlRegionFor(region string) (string, bool) {
+	switch {
+	case govCloudRegion.MatchString(region):
+		return GovCloudControlRegion, true
+	case awsPartitionRegion.MatchString(region):
+		return ControlRegion, true
+	}
+	return "", false
+}
 
 // InfraAccountID is spore.host's own infra account, where nothing is marked
 // (spawn's footprintspawn.InfraAccountID).
