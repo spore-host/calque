@@ -70,6 +70,39 @@ func TestParseTeardownArgs(t *testing.T) {
 	}
 }
 
+// calque#254: calque's creators mark its lease in the partition's control
+// region only, so --lease-region accepts that region and refuses any other,
+// before anything is read or claimed.
+func TestTeardownLeaseRegionIsThePartitionsControlRegion(t *testing.T) {
+	for region, want := range map[string]string{
+		"us-east-1":     "",
+		"us-gov-west-1": "",
+		"us-west-2": `--lease-region "us-west-2": calque keeps its teardown lease in its partition's control region, us-east-1, where its creators mark it; ` +
+			"a lease claimed in us-west-2 would not stop a calque run from creating while this teardown deletes. Use --lease-region us-east-1, or leave the flag out",
+		"eu-west-1":     "Use --lease-region us-east-1, or leave the flag out",
+		"us-gov-east-1": `its partition's control region, us-gov-west-1, where its creators mark it; a lease claimed in us-gov-east-1 would not stop a calque run from creating while this teardown deletes. Use --lease-region us-gov-west-1`,
+		"cn-north-1":    `--lease-region "cn-north-1": calque keeps its teardown lease in its partition's control region, us-east-1 in aws or us-gov-west-1 in aws-us-gov, and "cn-north-1" is a region of neither partition`,
+		"":              `--lease-region "": `,
+	} {
+		for _, mode := range []string{"report", "reap"} {
+			o, err := parseTeardownArgs([]string{"--plan", "-", "--mode", mode, "--lease-region", region})
+			switch {
+			case want == "" && (err != nil || o.leaseRegion != region):
+				t.Errorf("--mode %s --lease-region %q: %v (lease region %q), want it accepted", mode, region, err, o.leaseRegion)
+			case want != "" && (err == nil || !strings.Contains(err.Error(), want)):
+				t.Errorf("--mode %s --lease-region %q: %v, want a refusal containing %q", mode, region, err, want)
+			}
+		}
+	}
+	// The default is us-east-1, so a GovCloud refusal does not suggest it.
+	if _, err := parseTeardownArgs([]string{"--plan", "-", "--lease-region", "us-gov-east-1"}); err == nil || strings.Contains(err.Error(), "leave the flag out") {
+		t.Errorf("a GovCloud refusal says to leave the flag out, whose default is us-east-1: %v", err)
+	}
+	if o, err := parseTeardownArgs([]string{"--plan", "-"}); err != nil || o.leaseRegion != "us-east-1" {
+		t.Errorf("default --lease-region %q (%v), want us-east-1", o.leaseRegion, err)
+	}
+}
+
 func TestNoLeaseFlagIsHidden(t *testing.T) {
 	var buf bytes.Buffer
 	fsArgs := []string{"-h"}

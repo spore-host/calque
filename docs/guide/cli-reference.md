@@ -341,7 +341,7 @@ credentials belong to.
 | `--plan` | *(required)* | The footprint JSON, a file or `-` for stdin. |
 | `--mode` | `report` | `report` re-checks every resource and says what would be deleted, deleting nothing. `reap` deletes. |
 | `--yes` | `false` | **Required** with `--mode reap`. |
-| `--lease-region` | `us-east-1` | Region of the `spore-host-lifecycle` table holding calque's account-wide teardown lease. calque's creators mark the lease in `us-east-1` only, so a teardown with any other `--lease-region` is not fenced from a calque run. |
+| `--lease-region` | `us-east-1` | Region of the `spore-host-lifecycle` table holding calque's account-wide teardown lease. It must be the partition's control region: `us-east-1`, or `us-gov-west-1` in GovCloud. calque's creators mark the lease there, so a lease anywhere else would not fence a calque run, and any other value is refused before anything is read. In GovCloud calque's creators mark nothing today, so a teardown there is not fenced by them either. |
 | `-o` | `table` | `table` or `json` (the executor's result). |
 
 Dependents go first: a queue before its grant, a grant and an instance

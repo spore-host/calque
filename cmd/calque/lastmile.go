@@ -303,7 +303,9 @@ func safeDebugf(debugf func(string, ...any), format string, args ...any) {
 // cost a DescribeRegions on every invocation plus a GetItem and a Scan in
 // each of ~17 regions every 6 h, all to read items calque never writes; the
 // regions where calque resources were found would need the full inventory
-// first. A teardown run with a non-default --lease-region is not seen.
+// first. `calque teardown` accepts no other --lease-region but GovCloud's
+// control region (calque#254), whose table, outside the aws partition, the
+// last mile does not read.
 //
 // FullVisibility is false. calque's idleness belongs to its backstop, the
 // spawn reaper's calque module (spawn#1654), and calque's footprint does not

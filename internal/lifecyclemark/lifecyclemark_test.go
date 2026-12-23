@@ -292,6 +292,24 @@ func TestMarkOnlyInTheAWSPartition(t *testing.T) {
 	}
 }
 
+// calque#254: the control region of each partition calque keeps its lease
+// in, and none for the others.
+func TestControlRegionFor(t *testing.T) {
+	for region, want := range map[string]string{
+		"us-east-1": ControlRegion, "us-west-2": ControlRegion, "eu-west-1": ControlRegion, "ap-southeast-2": ControlRegion,
+		"us-gov-west-1": GovCloudControlRegion, "us-gov-east-1": GovCloudControlRegion,
+		"cn-north-1": "", "us-iso-east-1": "", "us-isob-east-1": "", "eusc-de-east-1": "", "": "", "US-EAST-1": "", "us-east": "",
+	} {
+		got, ok := ControlRegionFor(region)
+		if got != want || ok != (want != "") {
+			t.Errorf("ControlRegionFor(%q) = %q, %v; want %q", region, got, ok, want)
+		}
+	}
+	if ControlRegion != "us-east-1" || GovCloudControlRegion != "us-gov-west-1" {
+		t.Errorf("control regions %s and %s, want us-east-1 and us-gov-west-1", ControlRegion, GovCloudControlRegion)
+	}
+}
+
 func TestArnPartition(t *testing.T) {
 	for in, want := range map[string]string{
 		"arn:aws:sts::111122223333:assumed-role/r/s":        "aws",
