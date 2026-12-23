@@ -21,6 +21,18 @@ per [semver.org](https://semver.org/#spec-item-4).
   partition, so a GovCloud teardown is not fenced by them either. New in
   `internal/lifecyclemark`: `ControlRegionFor` and `GovCloudControlRegion`.
 
+### Fixed
+
+- **calque's footprint no longer fails its IAM listing for a role or
+  instance profile deleted since the listing** (#254). `calquefootprint`
+  listed calque's roles and profiles, then read each by name; a
+  `NoSuchEntity` from that read (one a running `calque teardown` deleted in
+  between) failed the whole IAM listing, so the footprint came back
+  incomplete and classed what it could not see active. spawn's reaper read
+  that as calque activity, and its observation took the running teardown's
+  lease. Such a role or profile is now left out as gone. Any other error
+  (throttling, access denied) still fails the listing.
+
 ## [0.9.1] - 2026-12-20
 
 ### Changed

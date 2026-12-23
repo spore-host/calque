@@ -157,6 +157,11 @@ func Inventory(ctx context.Context, c Clients, o Options, now time.Time) (*Footp
 
 func isCalqueRoleName(name string) bool { return matchesName(TypeRole, name) }
 
+// collectIAM lists calque's roles and instance profiles, each read in full.
+// One deleted between the listing and its own read (NoSuchEntity: a
+// `calque teardown` or the spawn reaper deleting it) is gone, and left
+// out; any other error fails the listing, which Collect records as
+// Incomplete (calque#254).
 func collectIAM(ctx context.Context, api IAMAPI, s *Snapshot) error {
 	var marker *string
 	for {
@@ -170,6 +175,9 @@ func collectIAM(ctx context.Context, api IAMAPI, s *Snapshot) error {
 				continue
 			}
 			role, err := readRole(ctx, api, name)
+			if isIAMNotFound(err) {
+				continue // deleted since the listing (a teardown running)
+			}
 			if err != nil {
 				return err
 			}
@@ -197,6 +205,9 @@ func collectIAM(ctx context.Context, api IAMAPI, s *Snapshot) error {
 			}
 			// ListInstanceProfiles returns no tags.
 			got, err := api.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(name)})
+			if isIAMNotFound(err) {
+				continue // deleted since the listing (a teardown running)
+			}
 			if err != nil {
 				return fmt.Errorf("get instance profile %s: %w", name, err)
 			}
