@@ -9,6 +9,8 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-23
+
 ### Changed
 
 - **`calque teardown --lease-region` accepts only the partition's control
