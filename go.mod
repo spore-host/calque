@@ -3,24 +3,24 @@ module github.com/spore-host/calque
 go 1.26.0
 
 require (
-	github.com/aws/aws-sdk-go-v2 v1.50.0
-	github.com/aws/aws-sdk-go-v2/config v1.34.0
-	github.com/aws/aws-sdk-go-v2/credentials v1.22.0
-	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.39
-	github.com/aws/aws-sdk-go-v2/service/bedrock v1.77.0
-	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.0
-	github.com/aws/aws-sdk-go-v2/service/ec2 v1.355.0
-	github.com/aws/aws-sdk-go-v2/service/efs v1.55.0
-	github.com/aws/aws-sdk-go-v2/service/iam v1.72.0
-	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0
-	github.com/aws/aws-sdk-go-v2/service/sqs v1.55.0
-	github.com/aws/aws-sdk-go-v2/service/sts v1.57.0
-	github.com/aws/smithy-go v1.30.1
+	github.com/aws/aws-sdk-go-v2 v1.51.0
+	github.com/aws/aws-sdk-go-v2/config v1.34.1
+	github.com/aws/aws-sdk-go-v2/credentials v1.22.1
+	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.40
+	github.com/aws/aws-sdk-go-v2/service/bedrock v1.77.1
+	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.1
+	github.com/aws/aws-sdk-go-v2/service/ec2 v1.356.0
+	github.com/aws/aws-sdk-go-v2/service/efs v1.55.1
+	github.com/aws/aws-sdk-go-v2/service/iam v1.72.1
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.1
+	github.com/aws/aws-sdk-go-v2/service/sqs v1.55.1
+	github.com/aws/aws-sdk-go-v2/service/sts v1.57.1
+	github.com/aws/smithy-go v1.31.0
 	github.com/spore-host/cohort v0.2.0
 	github.com/spore-host/lagotto v0.74.0
 	github.com/spore-host/libs v0.61.0
-	github.com/spore-host/spawn v0.161.0
-	github.com/spore-host/truffle v0.63.0
+	github.com/spore-host/spawn v0.175.0
+	github.com/spore-host/truffle v0.64.1
 	golang.org/x/tools v0.54.0
 )
 
@@ -28,36 +28,37 @@ require (
 	github.com/BurntSushi/toml v1.4.0 // indirect
 	github.com/Microsoft/hcsshim v0.14.1 // indirect
 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 // indirect
-	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.31 // indirect
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.0 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue v1.21.12 // indirect
-	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.14 // indirect
+	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.15 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.4.16 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.17 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.17 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.17 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.18 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.18 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.18 // indirect
 	github.com/aws/aws-sdk-go-v2/service/account v1.32.4 // indirect
+	github.com/aws/aws-sdk-go-v2/service/cloudformation v1.82.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs v1.73.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/dynamodbstreams v1.46.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ebs v1.34.7 // indirect
 	github.com/aws/aws-sdk-go-v2/service/eventbridge v1.55.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/fsx v1.65.10 // indirect
 	github.com/aws/aws-sdk-go-v2/service/imagebuilder v1.55.6 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.29 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.18 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/endpoint-discovery v1.13.17 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.17 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.17 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.30 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.19 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/endpoint-discovery v1.13.18 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.18 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/kms v1.52.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/lambda v1.113.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/pricing v1.49.4 // indirect
+	github.com/aws/aws-sdk-go-v2/service/pricing v1.51.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi v1.33.3 // indirect
 	github.com/aws/aws-sdk-go-v2/service/scheduler v1.25.4 // indirect
-	github.com/aws/aws-sdk-go-v2/service/servicequotas v1.43.4 // indirect
-	github.com/aws/aws-sdk-go-v2/service/signin v1.16.0 // indirect
+	github.com/aws/aws-sdk-go-v2/service/servicequotas v1.43.6 // indirect
+	github.com/aws/aws-sdk-go-v2/service/signin v1.16.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sns v1.47.5 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.79.3 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sso v1.41.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.0 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sso v1.41.1 // indirect
+	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/xray v1.36.23 // indirect
 	github.com/blang/semver v3.5.1+incompatible // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
@@ -124,7 +125,6 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.61.0 // indirect
-	golang.org/x/crypto/openpgp v0.1.0-deprecated // indirect
 	golang.org/x/mod v0.44.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
