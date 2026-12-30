@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -88,21 +89,46 @@ func Syntax(t testing.TB, shell, script string) {
 
 // stub records its argv, NUL-separated, in a file of its own under
 // $STUB_REC, then each variable named in $STUB_ENV as NAME=VALUE in a .env
-// file beside it, and exits 0. noclobber makes claiming the next number
-// atomic, so a pipeline's concurrent stubs never share one. It uses only
-// builtins: any command may be stubbed.
-const stub = `#!/bin/sh
-set -C
+// file beside it, and exits 0. Creating the file under noclobber claims the
+// next number atomically, so a pipeline's concurrent stubs never share one.
+// The attempt runs in a subshell: dash, sh on Ubuntu, exits outright with
+// status 2 when a redirection on the special builtin : fails, so a bare
+// `: > taken` would end the stub at its first taken number. It uses only
+// builtins and subshells, so any command may be stubbed, and says on stderr
+// why it could not record a call. Its #! line is stubShell's.
+const stub = `
+if [ ! -d "$STUB_REC" ]; then
+	echo "shqtest stub $0: no record directory STUB_REC=$STUB_REC" >&2
+	exit 125
+fi
 i=0
-while ! { : > "$STUB_REC/$i"; } 2>/dev/null; do i=$((i+1)); done
-set +C
-printf '%s\0' "$0" "$@" >> "$STUB_REC/$i"
-: >> "$STUB_REC/$i.env"
+while ! (set -C; : > "$STUB_REC/$i") 2>/dev/null; do
+	i=$((i+1))
+	if [ "$i" -gt 1000 ]; then
+		echo "shqtest stub $0: cannot create a record in $STUB_REC" >&2
+		exit 125
+	fi
+done
+if ! printf '%s\0' "$0" "$@" >> "$STUB_REC/$i"; then
+	echo "shqtest stub $0: cannot write $STUB_REC/$i" >&2
+	exit 125
+fi
+printf '' >> "$STUB_REC/$i.env"
 for v in $STUB_ENV; do
 	eval "printf '%s=%s\0' \"\$v\" \"\${$v-}\"" >> "$STUB_REC/$i.env"
 done
 exit 0
 `
+
+// stubShell is the shell the stubs run under: dash where it is installed,
+// so a stub meets the strictest of the shells calque's scripts run under
+// (sh on Ubuntu) on every machine, and /bin/sh otherwise.
+func stubShell() string {
+	if p, err := osexec.LookPath("dash"); err == nil && safePath.MatchString(p) {
+		return p
+	}
+	return "/bin/sh"
+}
 
 // Sandbox is a directory tree a script runs in: an empty working directory,
 // a bin directory of stubs first on PATH, and its own TMPDIR and HOME.
@@ -161,10 +187,21 @@ func (s *Sandbox) Stub(names ...string) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			s.t.Fatal(err)
 		}
-		if err := os.WriteFile(p, []byte(stub), 0o700); err != nil { // #nosec G306 -- a stub must be executable
+		if err := writeExecutable(p, []byte("#!"+stubShell()+stub)); err != nil {
 			s.t.Fatal(err)
 		}
 	}
+}
+
+// writeExecutable writes an executable file holding syscall.ForkLock for
+// reading, so no fork in this process happens while the file is open for
+// writing. Otherwise a child forked meanwhile (a parallel test starting its
+// shell) holds the write descriptor until it execs, and running the file in
+// that window fails with ETXTBSY, "Text file busy" (go.dev/issue/22315).
+func writeExecutable(p string, b []byte) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	return os.WriteFile(p, b, 0o700) // #nosec G306 -- a stub must be executable
 }
 
 // Call is one run of a stub.
@@ -282,6 +319,11 @@ func (s *Sandbox) Run(shell, script string) Result {
 		r.Exit = ee.ExitCode()
 	}
 	r.Stdout, r.Stderr = stdout.String(), stderr.String()
+	if r.Exit != 0 {
+		// Shown when the test fails (or under -v): the script's own account
+		// of why, including a stub's, next to the failure.
+		s.t.Logf("%s exited %d; stderr:\n%s", shell, r.Exit, r.Stderr)
+	}
 	r.Calls = s.calls()
 	_ = filepath.WalkDir(s.Root, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.Name() == "PWNED" {

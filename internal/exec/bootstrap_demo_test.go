@@ -489,10 +489,8 @@ func bootstrapValuesAreOneWord(t *testing.T, bash, v string) {
 		case "host":
 			c.HostMode, c.PythonVersion, c.PipPackages = true, v, []string{v}
 		}
-		script := c.Command()
-		for _, sh := range shqtest.Shells(t) {
-			shqtest.Syntax(t, sh, script)
-		}
+		script := c.Command() // #!/bin/bash, with pipefail: bash only
+		shqtest.Syntax(t, bash, script)
 		want := [][]string{
 			{"mkdir", "-p", wd},
 			{"aws", "s3", "cp", "--recursive", "s3://" + v + "/runs/" + v + "/art/", wd + "/"},

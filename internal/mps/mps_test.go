@@ -204,9 +204,7 @@ func TestDaemonScripts_ValuesAreOneWord(t *testing.T) {
 			sb.Env = []string{"CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY"}
 			pipe, log := "/tmp/mps/"+v+"/pipe", "/tmp/mps/"+v+"/log"
 			script := StartDaemonScript(1, pipe, log)
-			for _, sh := range shells {
-				shqtest.Syntax(t, sh, script)
-			}
+			shqtest.Syntax(t, bash, script)
 			r := sb.Run(bash, script)
 			what := fmt.Sprintf("start %q", v)
 			inner := sudoCommand(r)

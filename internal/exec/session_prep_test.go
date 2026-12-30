@@ -105,10 +105,8 @@ func TestInstanceScripts_SessionValuesAreOneWord(t *testing.T) {
 			// The prep's log and done marker are calque_put's (calque#277);
 			// without them the prep is its own lines only.
 			p := SessionPrep{BaseImage: v, Bucket: v, WorkerDir: wd, Region: v, RunID: v}
-			script := p.PrepCommand("sessions/" + v + "/artifacts")
-			for _, sh := range shqtest.Shells(t) {
-				shqtest.Syntax(t, sh, script)
-			}
+			script := p.PrepCommand("sessions/" + v + "/artifacts") // #!/bin/bash, with pipefail: bash only
+			shqtest.Syntax(t, bash, script)
 			shqtest.Expect(t, fmt.Sprintf("prep/%q", v), sb.Run(bash, script), script,
 				[]string{"mkdir", "-p", wd},
 				[]string{"aws", "s3", "cp", "--recursive", "s3://" + v + "/sessions/" + v + "/artifacts/", wd + "/"},
@@ -117,9 +115,7 @@ func TestInstanceScripts_SessionValuesAreOneWord(t *testing.T) {
 
 			rung := "sessions/" + v + "/rung-4"
 			script = TestRunCommand(v, wd, v, v, v, rung+"/manifest.json", v, rung+"/test.log", rung+"/occ.json", rung+"/occ.jsonl")
-			for _, sh := range shqtest.Shells(t) {
-				shqtest.Syntax(t, sh, script)
-			}
+			shqtest.Syntax(t, bash, script)
 			put := func(file, key string) []string {
 				return append([]string{"aws"}, taggedPut(v, key, sb.Tmp+"/"+file, v)...)
 			}

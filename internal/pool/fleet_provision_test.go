@@ -237,9 +237,7 @@ func TestBuildFleetWorkerBootstrapCommand_ValuesAreOneWord(t *testing.T) {
 			wd := filepath.Join(sb.Root, "w", v)
 			sb.Stub(wd + "/warmd")
 			cmd := buildFleetWorkerBootstrapCommand(v, v, "s3://"+v+"/fleet/"+v+"/artifacts/", wd, v, v, 900)
-			for _, sh := range shqtest.Shells(t) {
-				shqtest.Syntax(t, sh, cmd)
-			}
+			shqtest.Syntax(t, bash, cmd)
 			shqtest.Expect(t, fmt.Sprintf("%q", v), sb.Run(bash, cmd), cmd,
 				[]string{"mkdir", "-p", wd},
 				[]string{"aws", "s3", "cp", "--recursive", "s3://" + v + "/fleet/" + v + "/artifacts/", wd + "/"},

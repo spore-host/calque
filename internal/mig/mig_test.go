@@ -150,9 +150,7 @@ func TestScripts_ValuesAreOneWord(t *testing.T) {
 			t.Parallel()
 			sb := shqtest.New(t, "sudo", "nvidia-smi")
 			script := ProvisionScript(v, Profile{Name: v}, 2)
-			for _, sh := range shells {
-				shqtest.Syntax(t, sh, script)
-			}
+			shqtest.Syntax(t, bash, script)
 			shqtest.Expect(t, fmt.Sprintf("provision %q", v), sb.Run(bash, script), script,
 				[]string{"sudo", "nvidia-smi", "-i", v, "-mig", "1"},
 				[]string{"sudo", "nvidia-smi", "mig", "-i", v, "-cgi", v + "," + v, "-C"})
