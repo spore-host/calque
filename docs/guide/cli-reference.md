@@ -296,7 +296,7 @@ teardown may delete it. It deletes nothing.
 |---|---|---|
 | `--region` | `us-east-1` | Region to list. IAM is global and always listed. |
 | `--all-regions` | `false` | List every region enabled in the account. Exclusive with `--region`. Without it, IAM roles and instance profiles are always classed `active`, because an instance in a region not listed could be using them. |
-| `--bucket` | *(none)* | S3 bucket calque wrote into; repeatable, or comma-separated. calque keeps no record of the buckets you pass it, so it looks only in these, only under `runs/`, `fleet/` and `ami-bake/`, and reports only objects tagged `spore-host:managed-by=calque`. Untagged objects there are counted in a warning, not listed. |
+| `--bucket` | *(none)* | S3 bucket calque wrote into; repeatable, or comma-separated. calque keeps no record of the buckets you pass it, so it looks only in these, only under `runs/`, `fleet/`, `ami-bake/`, `sessions/` and `spawn/`, and reports only objects tagged `spore-host:managed-by=calque`. Untagged objects there are counted in a warning, not listed. |
 | `-o` | `table` | `table`, or `json`: the shared `libs/footprint` report (schema 1) plus a `details` object with message and worker counts, ENIs and the instances using each role. |
 | `--max-objects` | `10000` | Most S3 objects examined per bucket (one `GetObjectTagging` each). |
 
