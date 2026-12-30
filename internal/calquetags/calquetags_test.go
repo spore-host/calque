@@ -3,6 +3,7 @@ package calquetags
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -72,19 +73,80 @@ func TestValue_ReplacesIllegalCharactersAndCaps(t *testing.T) {
 
 func TestConverge_KeepsFirstCreatedAndFixesTheRest(t *testing.T) {
 	want := For("pool:m", t0)
-	// An untagged resource (an older calque's) gets the whole set.
-	if got := Converge(nil, want); len(got) != len(want) {
-		t.Errorf("Converge(nil) = %v, want all of %v", got, want)
+	// calque's own resource from an older calque, managed-by=calque and
+	// nothing else, gets the rest of the set.
+	if got := Converge(map[string]string{tags.ManagedBy: "calque"}, want); len(got) != len(want)-1 || got[tags.Scope] != "pool:m" {
+		t.Errorf("Converge(managed-by=calque only) = %v, want the rest of %v", got, want)
 	}
 	// An already-tagged resource gets nothing, even though want's created is newer.
 	have := For("pool:m", t0.Add(-48*time.Hour))
 	if got := Converge(have, want); len(got) != 0 {
 		t.Errorf("Converge(tagged) = %v, want nothing (created is never moved)", got)
 	}
-	// A wrong managed-by (spawn stamping its own on create) is corrected.
-	have[tags.ManagedBy] = "spawn"
-	if got := Converge(have, want); len(got) != 1 || got[tags.ManagedBy] != "calque" {
-		t.Errorf("Converge(managed-by=spawn) = %v, want only managed-by=calque", got)
+	// A stale key of calque's own is corrected.
+	have[tags.Scope] = "pool:old"
+	if got := Converge(have, want); len(got) != 1 || got[tags.Scope] != "pool:m" {
+		t.Errorf("Converge(stale scope) = %v, want only the scope", got)
+	}
+}
+
+// TestConverge_WritesNothingOnAResourceNotCalques (calque#266, calque#230):
+// another tool's managed-by is never overwritten, and a resource with no
+// managed-by, matched only by its name, is not given calque's tags.
+func TestConverge_WritesNothingOnAResourceNotCalques(t *testing.T) {
+	want := For("pool:m", t0)
+	for name, have := range map[string]map[string]string{
+		"untagged":       nil,
+		"spawn's legacy": {"spawn:managed": "true", "spawn:created-by": "spawn"},
+		"lagotto's":      {tags.ManagedBy: string(tags.ToolLagotto)},
+		"spawn's":        {tags.ManagedBy: string(tags.ToolSpawn), tags.Scope: "pool:m"},
+		"empty value":    {tags.ManagedBy: ""},
+	} {
+		if got := Converge(have, want); len(got) != 0 {
+			t.Errorf("Converge(%s) = %v, want nothing", name, got)
+		}
+	}
+}
+
+// TestCheckOwned: only managed-by=calque passes; the refusal says whose it
+// is, or that it has no managed-by and how to tag it.
+func TestCheckOwned(t *testing.T) {
+	if err := CheckOwned(KindRole, "calque-pool-worker", "", For(ScopePoolWorkers, t0)); err != nil {
+		t.Errorf("CheckOwned(calque's) = %v", err)
+	}
+	foreign := CheckOwned(KindRole, "calque-pool-worker", "", map[string]string{tags.ManagedBy: "lagotto", Managed: "true"})
+	var nc *NotCalquesError
+	if !errors.As(foreign, &nc) || !errors.Is(foreign, ErrNotCalques) || nc.Owner != "lagotto" {
+		t.Fatalf("CheckOwned(lagotto's) = %#v, want a NotCalquesError naming lagotto", foreign)
+	}
+	for _, want := range []string{"IAM role calque-pool-worker", "spore-host:managed-by=lagotto", "lagotto's, not calque's", "will not use or delete it"} {
+		if !strings.Contains(foreign.Error(), want) {
+			t.Errorf("foreign refusal %q lacks %q", foreign, want)
+		}
+	}
+	// calque:managed=true and spawn:managed=true do not make it calque's.
+	untagged := CheckOwned(KindRole, "calque-pool-worker", "", map[string]string{Managed: "true", "spawn:managed": "true"})
+	if !errors.As(untagged, &nc) || nc.Owner != "" || !nc.SpawnLegacy {
+		t.Fatalf("CheckOwned(untagged) = %#v, want a NotCalquesError with no owner", untagged)
+	}
+	for _, want := range []string{"IAM role calque-pool-worker", "no spore-host:managed-by tag", "only spawn's legacy",
+		"aws iam tag-role --role-name calque-pool-worker --tags Key=spore-host:managed-by,Value=calque", "Otherwise delete it"} {
+		if !strings.Contains(untagged.Error(), want) {
+			t.Errorf("untagged refusal %q lacks %q", untagged, want)
+		}
+	}
+	for kind, want := range map[Kind]string{
+		KindInstanceProfile: "aws iam tag-instance-profile --instance-profile-name n --tags",
+		KindQueue:           "aws sqs tag-queue --queue-url https://q/n --tags spore-host:managed-by=calque",
+		KindSecurityGroup:   "aws ec2 create-tags --resources https://q/n --tags",
+	} {
+		id := "https://q/n"
+		if kind == KindInstanceProfile {
+			id = ""
+		}
+		if err := CheckOwned(kind, "n", id, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("CheckOwned(%s) = %v, want it to say %q", kind, err, want)
+		}
 	}
 }
 
@@ -199,54 +261,146 @@ func TestPutObject_OtherErrorsAreReturned(t *testing.T) {
 	}
 }
 
-// TestEnsureRoleTags_ConvergesAnOlderRole: a role and profile an older
-// calque created carry only spawn's tags. EnsureRoleTags adds the calque set
-// to both and, since they were not read as calque's, leaves spawn's. The next
-// call reads them as calque's and removes spawn's legacy key (calque#264),
-// tagging nothing; a third writes nothing.
-func TestEnsureRoleTags_ConvergesAnOlderRole(t *testing.T) {
+// TestEnsureRoleTags_ConvergesCalquesRole: a role and profile of calque's
+// from an older calque carry managed-by=calque but not the rest of the set.
+// EnsureRoleTags adds the rest to both, keeps the first spore-host:created,
+// and a second call writes nothing.
+func TestEnsureRoleTags_ConvergesCalquesRole(t *testing.T) {
 	f := awstest.NewIAM()
-	f.SeedRole("calque-pool-worker", map[string]string{"spawn:managed": "true"})
-	cfg := awstest.Config(awstest.Services{"IAM": f.Handle})
-	c := iam.NewFromConfig(cfg)
-	want := For(ScopePoolWorkers, t0)
-	if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", want); err != nil {
+	f.SeedRole("calque-pool-worker", map[string]string{tags.ManagedBy: "calque", tags.Created: "2026-11-01T10:00:00Z"})
+	c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": f.Handle}))
+	if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0)); err != nil {
 		t.Fatal(err)
 	}
 	for _, got := range []map[string]string{f.RoleTags("calque-pool-worker"), f.ProfileTags("calque-pool-worker")} {
-		if !tags.IsManagedBy(got, tags.ToolCalque) || got["spawn:managed"] != "true" || got[tags.Scope] != ScopePoolWorkers {
-			t.Errorf("tags = %v, want calque's set added beside spawn's", got)
+		if !tags.IsManagedBy(got, tags.ToolCalque) || got[tags.Scope] != ScopePoolWorkers || got[Managed] != "true" ||
+			got[tags.Created] != "2026-11-01T10:00:00Z" {
+			t.Errorf("tags = %v, want calque's set, the first created kept", got)
 		}
 	}
 	before := len(f.Ops())
 	if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0.Add(time.Hour))); err != nil {
 		t.Fatal(err)
 	}
-	var writes []string
 	for _, op := range f.Ops()[before:] {
 		if !strings.HasPrefix(op, "Get") {
-			writes = append(writes, op)
+			t.Errorf("second EnsureRoleTags called %s; want reads only", op)
 		}
 	}
-	if strings.Join(writes, ",") != "UntagRole,UntagInstanceProfile" {
-		t.Errorf("second EnsureRoleTags wrote %v; want only the removal of spawn's key", writes)
-	}
-	for _, got := range []map[string]string{f.RoleTags("calque-pool-worker"), f.ProfileTags("calque-pool-worker")} {
-		if _, ok := got["spawn:managed"]; ok || !tags.IsManagedBy(got, tags.ToolCalque) {
-			t.Errorf("tags = %v, want calque's set without spawn:managed", got)
+}
+
+// writesTo returns the IAM operations in ops that change something.
+func writesTo(ops []string) []string {
+	var w []string
+	for _, op := range ops {
+		if !strings.HasPrefix(op, "Get") && !strings.HasPrefix(op, "List") {
+			w = append(w, op)
 		}
 	}
-	before = len(f.Ops())
-	if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0.Add(2*time.Hour))); err != nil {
-		t.Fatal(err)
+	return w
+}
+
+// TestEnsureRoleTags_RefusesARoleNotCalques (calque#266, calque#230): a role
+// with calque's name whose managed-by names another tool, or names none (an
+// older calque's, carrying only spawn's legacy tags, or one with no tags at
+// all), is refused: a NotCalquesError for the role and for its profile, and
+// nothing written to either. Before calque#230 the unmanaged one was tagged
+// managed-by=calque (adopted by its name), and before calque#266 another
+// tool's was retagged.
+func TestEnsureRoleTags_RefusesARoleNotCalques(t *testing.T) {
+	for name, tc := range map[string]struct {
+		seeded map[string]string
+		owner  string
+	}{
+		"other tool":     {with(legacy(), map[string]string{tags.ManagedBy: string(tags.ToolLagotto)}), "lagotto"},
+		"shared":         {with(legacy(), map[string]string{tags.ManagedBy: string(tags.ToolShared)}), "spore-host"},
+		"spawn's":        {map[string]string{tags.ManagedBy: string(tags.ToolSpawn)}, "spawn"},
+		"spawn's legacy": {legacy(), ""},
+		"untagged":       {nil, ""},
+		"calque:managed": {map[string]string{Managed: "true"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := awstest.NewIAM()
+			f.SeedRole("calque-pool-worker", tc.seeded)
+			c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": f.Handle}))
+			err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0))
+			if !errors.Is(err, ErrNotCalques) {
+				t.Fatalf("EnsureRoleTags = %v, want a refusal (ErrNotCalques)", err)
+			}
+			for _, want := range []string{"IAM role calque-pool-worker", "IAM instance profile calque-pool-worker"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name the %s", err, want)
+				}
+			}
+			if tc.owner != "" && !strings.Contains(err.Error(), "managed-by="+tc.owner) {
+				t.Errorf("refusal %q does not name the owner %s", err, tc.owner)
+			}
+			if w := writesTo(f.Ops()); len(w) != 0 {
+				t.Errorf("wrote %v to a role that is not calque's", w)
+			}
+			for what, got := range map[string]map[string]string{"role": f.RoleTags("calque-pool-worker"), "profile": f.ProfileTags("calque-pool-worker")} {
+				if len(got) != len(tc.seeded) {
+					t.Errorf("%s tags = %v, want them as seeded, %v", what, got, tc.seeded)
+				}
+				for k, v := range tc.seeded {
+					if got[k] != v {
+						t.Errorf("%s tag %s = %q, want %q kept", what, k, got[k], v)
+					}
+				}
+			}
+		})
 	}
-	for _, op := range f.Ops()[before:] {
-		if !strings.HasPrefix(op, "Get") {
-			t.Errorf("third EnsureRoleTags called %s; want reads only", op)
-		}
+}
+
+// TestEnsureRoleTags_RefusesBothWhenOnlyTheProfileIsNotCalques: a role of
+// calque's in a profile another tool's managed-by names: neither is written.
+func TestEnsureRoleTags_RefusesBothWhenOnlyTheProfileIsNotCalques(t *testing.T) {
+	f := awstest.NewIAM()
+	f.SeedRole("calque-fleet-worker", with(map[string]string{tags.ManagedBy: "calque"}, legacy()))
+	f.SeedProfileTags("calque-fleet-worker", map[string]string{tags.ManagedBy: "lagotto"})
+	c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": f.Handle}))
+	err := EnsureRoleTags(context.Background(), c, "calque-fleet-worker", For(ScopeFleetWorkers, t0))
+	if !errors.Is(err, ErrNotCalques) || !strings.Contains(err.Error(), "IAM instance profile calque-fleet-worker is tagged spore-host:managed-by=lagotto") ||
+		strings.Contains(err.Error(), "IAM role calque-fleet-worker") {
+		t.Fatalf("EnsureRoleTags = %v, want the profile refused, naming lagotto", err)
 	}
-	if got := f.RoleTags("calque-pool-worker")[tags.Created]; got != "2026-11-16T10:00:00Z" {
-		t.Errorf("spore-host:created = %q, want the first stamp kept", got)
+	if w := writesTo(f.Ops()); len(w) != 0 {
+		t.Errorf("wrote %v", w)
+	}
+}
+
+// TestCheckRole: the check before spawn's CreateOrGetInstanceProfile. A role
+// and profile that do not exist pass (spawn creates them tagged as calque's),
+// as do calque's; one that is not calque's is refused, naming it; a read that
+// fails is an error, not a refusal. It writes nothing.
+func TestCheckRole(t *testing.T) {
+	ctx := context.Background()
+	f := awstest.NewIAM()
+	c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": f.Handle}))
+	if err := CheckRole(ctx, c, "calque-real-run-0123456789abcdef"); err != nil {
+		t.Errorf("CheckRole(missing) = %v, want nil: spawn creates it", err)
+	}
+	f.SeedRole("calque-pool-worker", For(ScopePoolWorkers, t0))
+	if err := CheckRole(ctx, c, "calque-pool-worker"); err != nil {
+		t.Errorf("CheckRole(calque's) = %v", err)
+	}
+	f.SeedRole("calque-fleet-worker", map[string]string{tags.ManagedBy: "lagotto"})
+	err := CheckRole(ctx, c, "calque-fleet-worker")
+	var nc *NotCalquesError
+	if !errors.As(err, &nc) || nc.Owner != "lagotto" || !strings.Contains(err.Error(), "IAM role calque-fleet-worker is tagged spore-host:managed-by=lagotto") {
+		t.Errorf("CheckRole(lagotto's) = %v, want a refusal naming the role and lagotto", err)
+	}
+	f.SeedRole("calque-real-run-fedcba9876543210", legacy())
+	if err := CheckRole(ctx, c, "calque-real-run-fedcba9876543210"); !errors.Is(err, ErrNotCalques) ||
+		!strings.Contains(err.Error(), "aws iam tag-role --role-name calque-real-run-fedcba9876543210") {
+		t.Errorf("CheckRole(spawn's legacy only) = %v, want a refusal saying how to tag it", err)
+	}
+	if w := writesTo(f.Ops()); len(w) != 0 {
+		t.Errorf("CheckRole wrote %v", w)
+	}
+	f.Refuse("GetRole", &awstest.APIError{Code: "AccessDenied", Message: "iam:GetRole"})
+	if err := CheckRole(ctx, c, "calque-pool-worker"); err == nil || errors.Is(err, ErrNotCalques) || !IsAccessDenied(err) {
+		t.Errorf("CheckRole with GetRole denied = %v, want the AccessDenied, not a refusal", err)
 	}
 }
 
@@ -339,40 +493,6 @@ func TestEnsureRoleTags_RemovesSpawnsLegacyTagsFromCalqueRoles(t *testing.T) {
 	}
 }
 
-// TestEnsureRoleTags_LeavesOtherToolsAndUnmanagedRolesSpawnTags: only a role
-// or profile read as managed-by=calque loses spawn's keys. One that another
-// tool's managed-by names, or that has no managed-by at all (an older
-// calque's, carrying only spawn's tags), keeps them: no Untag call is made.
-// (calque's own set is still converged onto both, as calque#227 does; that is
-// unchanged here.)
-func TestEnsureRoleTags_LeavesOtherToolsAndUnmanagedRolesSpawnTags(t *testing.T) {
-	for name, seeded := range map[string]map[string]string{
-		"other tool": with(legacy(), map[string]string{tags.ManagedBy: string(tags.ToolLagotto)}),
-		"unmanaged":  legacy(),
-		"shared":     with(legacy(), map[string]string{tags.ManagedBy: string(tags.ToolShared)}),
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := awstest.NewIAM()
-			f.SeedRole("calque-pool-worker", seeded)
-			var u untagCalls
-			c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": u.wrap(f.Handle)}))
-			if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0)); err != nil {
-				t.Fatal(err)
-			}
-			if len(u.role) != 0 || len(u.profile) != 0 {
-				t.Errorf("Untag calls role=%v profile=%v, want none", u.role, u.profile)
-			}
-			for what, got := range map[string]map[string]string{"role": f.RoleTags("calque-pool-worker"), "profile": f.ProfileTags("calque-pool-worker")} {
-				for k, v := range legacy() {
-					if got[k] != v {
-						t.Errorf("%s tag %s = %q, want spawn's %q kept", what, k, got[k], v)
-					}
-				}
-			}
-		})
-	}
-}
-
 // TestWarnRoleTags_RefusedUntagWarnsAndContinues: a refused UntagRole or
 // UntagInstanceProfile is a warning naming both permissions, apart from the
 // tagging one, and the tagging still happens.
@@ -384,7 +504,9 @@ func TestWarnRoleTags_RefusedUntagWarnsAndContinues(t *testing.T) {
 	f.Refuse("UntagRole", &awstest.APIError{Code: "AccessDenied", Message: "iam:UntagRole"})
 	f.Refuse("UntagInstanceProfile", &awstest.APIError{Code: "AccessDenied", Message: "iam:UntagInstanceProfile"})
 	c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": f.Handle}))
-	WarnRoleTags(context.Background(), c, "calque-fleet-worker", For(ScopeFleetWorkers, t0))
+	if err := WarnRoleTags(context.Background(), c, "calque-fleet-worker", For(ScopeFleetWorkers, t0)); err != nil {
+		t.Fatalf("WarnRoleTags = %v, want nil: a refused untag is a warning", err)
+	}
 	out := warn.String()
 	if strings.Count(out, "[tags] WARNING") != 1 || !strings.Contains(out, "needs iam:UntagRole and iam:UntagInstanceProfile") ||
 		!strings.Contains(out, "remove spawn:managed, spawn:created-by, spawn:created-at, spawn:created from role calque-fleet-worker") ||
@@ -396,5 +518,20 @@ func TestWarnRoleTags_RefusedUntagWarnsAndContinues(t *testing.T) {
 	}
 	if err := EnsureRoleTags(context.Background(), c, "calque-fleet-worker", For(ScopeFleetWorkers, t0)); err == nil || !IsAccessDenied(err) {
 		t.Errorf("EnsureRoleTags = %v, want the AccessDenied", err)
+	}
+}
+
+// TestWarnRoleTags_ReturnsTheRefusal: a role that is not calque's is the one
+// outcome WarnRoleTags returns rather than warns about, so the caller stops.
+func TestWarnRoleTags_ReturnsTheRefusal(t *testing.T) {
+	warn := resetObjectTagging(t)
+	f := awstest.NewIAM()
+	f.SeedRole("calque-pool-worker", map[string]string{tags.ManagedBy: "lagotto"})
+	c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": f.Handle}))
+	if err := WarnRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0)); !errors.Is(err, ErrNotCalques) {
+		t.Errorf("WarnRoleTags = %v, want the refusal", err)
+	}
+	if warn.Len() != 0 {
+		t.Errorf("warned %q; the refusal is returned, not warned about", warn.String())
 	}
 }

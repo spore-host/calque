@@ -24,11 +24,21 @@
 //     its user chooses and records none of them, so it cannot find them on
 //     its own: a bucket not passed in Options.Buckets is not looked at.
 //
+// Collect finds these by calque's names and by calque's own calque:* tags.
+// Only spore-host:managed-by=calque makes one calque's (calque#230): Classify
+// reports those (ownership tagged), and, as foreign, one with calque's name
+// whose managed-by names another tool, a name clash calque's commands refuse.
+// The rest is not calque's and is not reported: a resource with calque's name
+// but no managed-by (there is no legacy-name row; a name alone is no longer
+// adopted), and an instance, AMI or snapshot carrying calque:* tags without
+// managed-by=calque. A report warning names them. What they use of calque's
+// is still judged with them: an instance under a calque profile keeps the
+// profile active, whoever's the instance is.
+//
 // Classify then judges each resource (see its doc), and footprint.Deletable
 // gives the verdict: only a resource tagged managed-by=calque, named like
 // one of Patterns, not user data and not in use (class active) is ever
-// deletable. A resource that matched only by name (made before calque#227
-// tagged everything) is reported, never deleted.
+// deletable. The tag and the name are both required.
 //
 // # Use from the reaper
 //

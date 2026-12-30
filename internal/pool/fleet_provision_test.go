@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/spore-host/libs/tags"
 )
 
 // TestFleetWorkerPolicyScopesToThisRunOnly is TestWorkerPolicyScopesToThisPoolOnly's
@@ -125,6 +127,23 @@ func TestDrainFleetWorkers_TerminatesOnlyThisRunsWorkers(t *testing.T) {
 	}
 	if len(remaining) != 1 || remaining[0].InstanceID != "i-3" {
 		t.Errorf("remaining instances = %+v, want only run-xyz's worker (i-3) left", remaining)
+	}
+}
+
+// TestDrainFleetWorkers_LeavesWorkersNotTaggedCalques (calque#230): the
+// calque:fleet-run tag finds a run's workers, but only one tagged
+// spore-host:managed-by=calque is calque's to terminate.
+func TestDrainFleetWorkers_LeavesWorkersNotTaggedCalques(t *testing.T) {
+	launch := newFakeLaunchAPI()
+	launch.seedFleet("calque-fleet-run-abc-worker-0", "i-1", "run-abc")
+	launch.seedTagged("calque-fleet-run-abc-worker-1", "i-2", map[string]string{fleetWorkerTag: "run-abc"})
+	launch.seedTagged("calque-fleet-run-abc-worker-2", "i-3", map[string]string{fleetWorkerTag: "run-abc", tags.ManagedBy: string(tags.ToolShared)})
+
+	if err := drainFleetWorkers(context.Background(), launch, "run-abc", "us-east-1"); err != nil {
+		t.Fatalf("drainFleetWorkers: %v", err)
+	}
+	if got := strings.Join(launch.terminated, ","); got != "i-1" {
+		t.Errorf("terminated %q, want only i-1, the worker tagged calque's", got)
 	}
 }
 

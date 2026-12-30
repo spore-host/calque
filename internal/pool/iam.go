@@ -140,11 +140,20 @@ func WorkerRoleTags(role string, now time.Time) map[string]string {
 // but touches no other inline policy.
 //
 // calque#227: spawn tags the role and profile (WorkerRoleTags) only when it
-// creates them, so they are then brought up to date on every call, which
-// tags a role an older calque created, and removes the spawn:* ownership keys
-// spawn before v0.186.0 stamped on them (calque#264); failing to tag is a
-// warning.
+// creates them, so an existing one of calque's is then brought up to date on
+// every call, and loses the spawn:* ownership keys spawn before v0.186.0
+// stamped on it (calque#264); failing to tag is a warning.
+//
+// calque#266, calque#230: the shared role and profile are used only if they
+// are missing (spawn creates them, tagged as calque's) or tagged
+// spore-host:managed-by=calque. One that names another tool, or none, is
+// refused with a *calquetags.NotCalquesError naming it, before spawn's call
+// writes to it (calquetags.CheckRole) and again after; its grant is not
+// written.
 func ensureWorkerProfile(ctx context.Context, profiles instanceProfileEnsurer, iamc IAMAPI, g workerGrant) (string, error) {
+	if err := calquetags.CheckRole(ctx, iamc, g.Role); err != nil { // before spawn writes to it (calque#266)
+		return "", fmt.Errorf("set up worker IAM instance profile: %w", err)
+	}
 	now := time.Now()
 	profile, err := profiles.CreateOrGetInstanceProfile(ctx, spawnaws.IAMRoleConfig{
 		RoleName:      g.Role,
@@ -154,7 +163,9 @@ func ensureWorkerProfile(ctx context.Context, profiles instanceProfileEnsurer, i
 	if err != nil {
 		return "", fmt.Errorf("set up worker IAM instance profile: %w", err)
 	}
-	calquetags.WarnRoleTags(ctx, iamc, g.Role, WorkerRoleTags(g.Role, now))
+	if err := calquetags.WarnRoleTags(ctx, iamc, g.Role, WorkerRoleTags(g.Role, now)); err != nil {
+		return "", fmt.Errorf("set up worker IAM instance profile: %w", err)
+	}
 	if err := putQueueGrant(ctx, iamc, g); err != nil {
 		return "", err
 	}

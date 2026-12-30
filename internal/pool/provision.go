@@ -13,6 +13,7 @@ import (
 	"github.com/spore-host/calque/internal/calquetags"
 	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/cohort"
+	"github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/launcher"
 	"github.com/spore-host/spawn/pkg/taskcohort"
@@ -449,11 +450,14 @@ func scaleWorkersCore(ctx context.Context, act *taskcohort.Actuator, obs *taskco
 const poolModelTag = "calque:pool-model"
 
 // discoverPoolWorkerIDs lists every instance currently tagged as belonging to
-// this pool (calque:pool-model == model) and returns their EntityIDs — the
-// worker Name tag ProvisionWorkers assigned each one
-// ("calque-pool-<model>-worker-<i>"). Returns an empty (non-nil) slice, not an
-// error, when the pool has no workers: "zero live workers" is a normal state
-// for a pool that was scaled down or never finished provisioning, not a fault.
+// this pool (calque:pool-model == model) and as calque's
+// (spore-host:managed-by=calque, which every worker calque launches carries,
+// calque#227) and returns their EntityIDs — the worker Name tag
+// ProvisionWorkers assigned each one ("calque-pool-<model>-worker-<i>").
+// calque:pool-model alone does not make an instance calque's to terminate
+// (calque#230). Returns an empty (non-nil) slice, not an error, when the pool
+// has no workers: "zero live workers" is a normal state for a pool that was
+// scaled down or never finished provisioning, not a fault.
 //
 // Takes taskcohort.LaunchAPI (the interface, not the concrete *spawnaws.Client)
 // so it — and everything built on it below — is unit-testable against an
@@ -466,7 +470,7 @@ func discoverPoolWorkerIDs(ctx context.Context, client taskcohort.LaunchAPI, mod
 	}
 	ids := make([]cohort.EntityID, 0, len(insts))
 	for _, in := range insts {
-		if in.Tags[poolModelTag] == model {
+		if in.Tags[poolModelTag] == model && tags.IsManagedBy(in.Tags, tags.ToolCalque) {
 			ids = append(ids, cohort.EntityID(in.Name))
 		}
 	}

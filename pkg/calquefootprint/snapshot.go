@@ -100,7 +100,10 @@ type EBSSnapshot struct {
 }
 
 // Instance is an EC2 instance tagged calque:managed=true that is not
-// terminated.
+// terminated. Every instance calque launches carries that tag and
+// spore-host:managed-by=calque. Collect lists them all, since any of them is
+// activity for a profile or queue of calque's; Classify reports only those
+// tagged managed-by=calque.
 type Instance struct {
 	Region, ID, State string
 	Tags              map[string]string

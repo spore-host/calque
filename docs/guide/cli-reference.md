@@ -181,7 +181,7 @@ existing workers.
 |---|---|---|
 | `--model` | *(required)* | Pool identity to delete. |
 | `--region` | `us-east-1` | AWS region. |
-| `--i-understand-this-terminates-instances` | `false` | **Required.** Terminates EVERY running worker instance in this pool, deletes its queue, and removes the pool's own queue grant from the shared `calque-pool-worker` role (calque#226). |
+| `--i-understand-this-terminates-instances` | `false` | **Required.** Terminates EVERY running worker instance in this pool, deletes its queue, and removes the pool's own queue grant from the shared `calque-pool-worker` role (calque#226). Only what is tagged `spore-host:managed-by=calque` is calque's (calque#230): a worker with the pool's `calque:pool-model` tag but not calque's `managed-by` is not terminated, and a `calque-pool-<model>` queue not tagged calque's is refused (the command fails, naming it, and keeps the queue and its grant). Reading the queue's tags needs `sqs:GetQueueUrl` and `sqs:ListQueueTags`. |
 
 ### `calque pool status [flags]` / `calque pool list [flags]` — read-only
 
@@ -300,17 +300,27 @@ teardown may delete it. It deletes nothing.
 | `-o` | `table` | `table`, or `json`: the shared `libs/footprint` report (schema 1) plus a `details` object with message and worker counts, ENIs and the instances using each role. |
 | `--max-objects` | `10000` | Most S3 objects examined per bucket (one `GetObjectTagging` each). |
 
-What it lists: the `calque-real-run-*`, `calque-pool-worker` and
+What it reads: the `calque-real-run-*`, `calque-pool-worker` and
 `calque-fleet-worker` roles and instance profiles, and the per-queue
 grants (`q-*`) on the two worker roles; the `calque-pool-*` and
 `calque-fleet-*` queues; `calque-nfs-sg` in each VPC; baked AMIs and their
 snapshots (`calque:baked-image`); instances tagged `calque:managed=true`;
 and the S3 objects above.
 
-Each resource gets an **ownership**: `tagged` (it carries
-`spore-host:managed-by=calque`), `legacy-name` (only its name or a
-`calque:*` tag matched, from before calque#227), or `foreign` (another
-tool's `managed-by`). Only `tagged` resources are ever deleted.
+What it lists of those, and each one's **ownership**, comes from the
+`spore-host:managed-by` tag alone (calque#230). One tagged
+`spore-host:managed-by=calque` is listed as `tagged`. A role, instance
+profile, grant, queue or `calque-nfs-sg` with calque's name but another
+tool's `managed-by` is listed as `foreign`, to show the name clash, which
+calque refuses to use. The rest matched only by a name or a `calque:*`
+tag, are not calque's, and are not listed: one warning names them (the
+first 10, then a count) with the `managed-by` each has. An older calque's
+untagged resource is one of these: if you have checked that it is
+calque's, tag it `spore-host:managed-by=calque` by hand, or delete it.
+What is not listed still counts as activity: an instance under one of
+calque's profiles keeps the profile `active`, whoever's the instance is.
+Only `tagged` resources are ever deleted, and only when their name matches
+calque's too.
 
 And a **class**:
 
@@ -355,8 +365,9 @@ is `refused`, with the reason, and is left along with everything it
 depends on. A re-check that cannot read what may be using a resource (a
 region where `ec2:DescribeInstances` is denied, say) leaves it too, but
 the row reads `failed`, with the error, and teardown exits non-zero.
-Resources kept for good (user data, not calque's, legacy names) read
-`kept`. Deleting a role removes it
+Resources kept for good (user data, or `foreign`) read `kept`. A
+resource that is not calque's and is not in the report is not in the plan,
+so teardown never reads or touches it. Deleting a role removes it
 from its instance profiles, deletes the profiles calque owns, deletes its
 inline policies, detaches its managed policies, and deletes the role.
 Managed policies (spawn's `spored-*`, AWS's) are only ever detached, never

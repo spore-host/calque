@@ -106,11 +106,19 @@ func RealRunPolicy(account, region, bucket string, extraBuckets []string) string
 //
 // calque#227: the role and profile are tagged spore-host:managed-by=calque
 // with scope bucket:<bucket> (RealRunRoleTags). spawn applies IAMRoleConfig.Tags
-// only when it CREATES the role, so a role an older calque made is brought up
-// to date afterwards, on every call (calquetags.EnsureRoleTags); a failure to
+// only when it CREATES the role, so an existing one of calque's is brought up
+// to date afterwards, on every call (calquetags.WarnRoleTags); a failure to
 // tag is a warning, not a failed run. The same call removes the spawn:*
 // ownership keys spawn before v0.186.0 stamped on the role and profile
 // (calque#264).
+//
+// calque#266, calque#230: an existing role or profile of this name is used
+// only if it is tagged spore-host:managed-by=calque. One that names another
+// tool, or names none (one an older calque made, carrying only spawn's tags,
+// is no longer adopted by its name), is refused with a
+// *calquetags.NotCalquesError naming it: checked before spawn's call
+// (calquetags.CheckRole), since spawn writes to a role it finds, and again
+// after it. Nothing is written to it.
 //
 // calque#252: it first marks calque's lifecycle lease with the client's
 // config (lifecyclemark.Mark), and creates nothing while a teardown is
@@ -124,6 +132,10 @@ func RealRunInstanceProfile(ctx context.Context, client *spawnaws.Client, region
 		return "", fmt.Errorf("resolve account id: %w", err)
 	}
 	role := roleNameForBucket(bucket)
+	iamc := iam.NewFromConfig(client.Config())
+	if err := calquetags.CheckRole(ctx, iamc, role); err != nil { // before spawn writes to it (calque#266)
+		return "", fmt.Errorf("set up real-run IAM instance profile: %w", err)
+	}
 	now := time.Now()
 	profile, err := client.CreateOrGetInstanceProfile(ctx, spawnaws.IAMRoleConfig{
 		RoleName:         role,
@@ -136,7 +148,9 @@ func RealRunInstanceProfile(ctx context.Context, client *spawnaws.Client, region
 	if err != nil {
 		return "", fmt.Errorf("set up real-run IAM instance profile: %w", err)
 	}
-	calquetags.WarnRoleTags(ctx, iam.NewFromConfig(client.Config()), role, RealRunRoleTags(bucket, now))
+	if err := calquetags.WarnRoleTags(ctx, iamc, role, RealRunRoleTags(bucket, now)); err != nil {
+		return "", fmt.Errorf("set up real-run IAM instance profile: %w", err)
+	}
 	return profile, nil
 }
 

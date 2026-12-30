@@ -37,6 +37,54 @@ per [semver.org](https://semver.org/#spec-item-4).
     alone, and `spawn cleanup` and `spawn orphans` leave it alone.
   - `docs/guide/getting-started.md` lists the boundary and the new IAM
     calls.
+- **A resource with calque's name but not calque's tag is no longer
+  calque's** (#230, #266). calque decided some ownership from a name alone,
+  and wrote `spore-host:managed-by=calque` onto an existing role or profile
+  that had no `managed-by` (#266), so a role someone else made under one of
+  calque's names became calque's, for its commands and for teardown. Now
+  only `spore-host:managed-by=calque` makes a resource calque's, and calque
+  never writes `managed-by` on a resource that exists. **This changes
+  behaviour**: a command that would use a role or instance profile
+  (`calque-real-run-<hash>`, `calque-pool-worker`, `calque-fleet-worker`),
+  queue (`calque-pool-<model>`, `calque-fleet-<run-id>`) or `calque-nfs-sg`
+  that exists without that tag now stops before writing anything to it,
+  with an error naming the resource and its owner:
+  - tagged for another tool (`spore-host:managed-by=spawn`, say): refused
+    and left exactly as it is. calque's names are fixed, so the command
+    cannot run in that account until the clash is resolved.
+  - no `spore-host:managed-by` (made by a calque from before calque#227, by
+    hand, or tagged only with spawn's `spawn:*` keys): refused too, because
+    calque cannot tell it is calque's. To resolve it, check that it is
+    calque's and tag it by hand, for example
+    `aws iam tag-role --role-name calque-pool-worker --tags Key=spore-host:managed-by,Value=calque`
+    and `aws iam tag-instance-profile` for its profile (the error prints the
+    command for the resource), or delete it and let calque create it again.
+  - A role spawn's `CreateOrGetInstanceProfile` creates for calque in the
+    same command is created with calque's tags, and works as before. spawn
+    does not say whether it created or found a role, so calque reads the
+    role and its profile first (`iam:GetRole`, `iam:GetInstanceProfile`,
+    which the setup already needed).
+  - `calque footprint` no longer reports `legacy-name` rows. A resource
+    matched by its name or a `calque:*` tag but not tagged calque's is left
+    out, and one warning names them with the `managed-by` each has. A
+    `foreign` row is still reported for a name clash (role, profile, grant,
+    queue, `calque-nfs-sg`). What is not reported still counts as activity:
+    an instance under a calque profile keeps it in use. Teardown deleted
+    only `tagged` rows before, and still does, so it deletes nothing new.
+    A plan file with `legacy-name` rows still loads, and those rows are
+    kept.
+  - `calque pool delete` and the fleet drain terminate only workers tagged
+    `spore-host:managed-by=calque`, and `pool delete` deletes the pool's
+    queue only when it is tagged so; otherwise it fails naming the queue,
+    and keeps it and its grant. `pool status` counts only those workers.
+  - Reusing an existing queue, and `pool delete`, now read the queue's tags
+    first: **new SQS calls** `sqs:GetQueueUrl` and `sqs:ListQueueTags` (the
+    second was already needed for tagging). Without `sqs:TagQueue` a queue
+    is still created untagged, with a `[tags] WARNING`, but it is not
+    calque's: a later `pool create` or `pool delete` refuses it, and it must
+    be deleted by hand.
+  - The spawn-key removal from #264 is unchanged: it runs only on a role or
+    profile tagged `spore-host:managed-by=calque`.
 
 ### Fixed
 
@@ -50,9 +98,8 @@ per [semver.org](https://semver.org/#spec-item-4).
   exactly those spawn keys from the role and from its profile, each when it
   is tagged `spore-host:managed-by=calque`, with one `iam:UntagRole` or
   `iam:UntagInstanceProfile`. A role or profile that names another tool, or
-  no tool, keeps them. A role tagged only by spawn (from before calque#227)
-  is tagged as calque's the first time, as before, and loses spawn's keys
-  the next.
+  no tool, is not calque's: calque now refuses it and writes nothing to it,
+  spawn's keys included (#266, under Changed).
   - **New IAM:** `iam:UntagRole` on `arn:aws:iam::ACCOUNT:role/calque-*` and
     `iam:UntagInstanceProfile` on
     `arn:aws:iam::ACCOUNT:instance-profile/calque-*`. Without them the run

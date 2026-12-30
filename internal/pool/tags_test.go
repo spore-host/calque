@@ -3,6 +3,7 @@ package pool
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -25,11 +26,14 @@ import (
 
 // ---- calque#227: everything the pool package creates is tagged ---------------
 
-// sqsService answers CreateQueue/ListQueueTags/TagQueue for one queue,
-// recording the CreateQueue input; the queue's tags are whatever create set.
+// sqsService answers GetQueueUrl/CreateQueue/ListQueueTags/TagQueue for one
+// queue, recording the CreateQueue input; the queue's tags are whatever create
+// set, or tags when it exists before the create.
 type sqsService struct {
 	mu     sync.Mutex
 	create *sqs.CreateQueueInput
+	// exists says the queue exists before any CreateQueue, tagged tags.
+	exists bool
 	tags   map[string]string
 	tagged []map[string]string // TagQueue calls
 	// createErrs are returned by successive CreateQueue calls before one
@@ -41,6 +45,11 @@ func (s *sqsService) handle(op string, in any) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch v := in.(type) {
+	case *sqs.GetQueueUrlInput:
+		if !s.exists && s.create == nil {
+			return nil, &sqstypes.QueueDoesNotExist{Message: awssdk.String("no queue " + awssdk.ToString(v.QueueName))}
+		}
+		return &sqs.GetQueueUrlOutput{QueueUrl: awssdk.String("https://sqs.test/" + awssdk.ToString(v.QueueName))}, nil
 	case *sqs.CreateQueueInput:
 		if len(s.createErrs) > 0 {
 			err := s.createErrs[0]
@@ -48,7 +57,7 @@ func (s *sqsService) handle(op string, in any) (any, error) {
 			return nil, err
 		}
 		s.create = v
-		if s.tags == nil {
+		if !s.exists && s.tags == nil {
 			s.tags = v.Tags
 		}
 		return &sqs.CreateQueueOutput{QueueUrl: awssdk.String("https://sqs.test/" + awssdk.ToString(v.QueueName))}, nil
@@ -112,18 +121,65 @@ func TestCreateRunQueue_TaggedAtCreate(t *testing.T) {
 	}
 }
 
-// TestCreatePoolQueue_ConvergesAnUntaggedExistingQueue: CreateQueue returns
-// an existing queue as is, so a pool queue an older calque created stays
-// untagged unless calque reads its tags back and adds the missing ones.
-func TestCreatePoolQueue_ConvergesAnUntaggedExistingQueue(t *testing.T) {
+// TestCreatePoolQueue_ConvergesCalquesExistingQueue: CreateQueue returns an
+// existing queue as is, so a pool queue of calque's that an older calque
+// tagged only managed-by=calque keeps lacking the rest unless calque reads
+// its tags back and adds the missing ones.
+func TestCreatePoolQueue_ConvergesCalquesExistingQueue(t *testing.T) {
 	f := newFakeSQS()
-	f.seedQueue(PoolQueueName("llama"), 0, 0) // untagged, as before calque#227
+	f.seedQueue(PoolQueueName("llama"), 0, 0) // managed-by=calque only
 	if _, err := CreatePoolQueue(context.Background(), awssdk.Config{}, f, "llama", 900); err != nil {
 		t.Fatal(err)
 	}
 	got := f.tagsOf(PoolQueueName("llama"))
-	if !tags.IsManagedBy(got, tags.ToolCalque) || got[calquetags.PoolModel] != "llama" {
+	if !tags.IsManagedBy(got, tags.ToolCalque) || got[calquetags.PoolModel] != "llama" || got[tags.Scope] != "pool:llama" {
 		t.Errorf("existing queue's tags = %v, want calque's set added by TagQueue", got)
+	}
+}
+
+// TestQueueCreators_RefuseAQueueNotCalques (calque#230, calque#266): an
+// existing queue with calque's name that has no managed-by (an older
+// calque's, no longer adopted by its name) or another tool's is refused
+// before CreateQueue, naming the queue, and nothing is written to it. Before
+// calque#230 the untagged one was tagged as calque's.
+func TestQueueCreators_RefuseAQueueNotCalques(t *testing.T) {
+	for name, create := range queueCreators {
+		for what, tc := range map[string]struct {
+			tags map[string]string
+			want string
+		}{
+			"untagged":       {map[string]string{}, "has calque's name but no spore-host:managed-by tag"},
+			"calque:managed": {map[string]string{calquetags.Managed: "true"}, "aws sqs tag-queue --queue-url"},
+			"another tool's": {map[string]string{tags.ManagedBy: "spawn"}, "is tagged spore-host:managed-by=spawn"},
+		} {
+			t.Run(name+"/"+what, func(t *testing.T) {
+				svc := &sqsService{exists: true, tags: tc.tags}
+				cfg := awstest.Config(awstest.Services{"SQS": svc.handle})
+				_, err := create(context.Background(), cfg, sqs.NewFromConfig(cfg))
+				if !errors.Is(err, calquetags.ErrNotCalques) || !strings.Contains(err.Error(), "SQS queue calque-") || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%s = %v; want a refusal naming the queue, with %q", name, err, tc.want)
+				}
+				if svc.create != nil || len(svc.tagged) != 0 {
+					t.Errorf("CreateQueue %+v / TagQueue %v on a queue that is not calque's", svc.create, svc.tagged)
+				}
+			})
+		}
+	}
+}
+
+// TestQueueCreators_RefuseAQueueWhoseTagsCannotBeRead: an existing queue
+// whose owner cannot be read is not used either.
+func TestQueueCreators_RefuseAQueueWhoseTagsCannotBeRead(t *testing.T) {
+	svc := &sqsService{exists: true, tags: map[string]string{tags.ManagedBy: "calque"}}
+	cfg := awstest.Config(awstest.Services{"SQS": func(op string, in any) (any, error) {
+		if op == "ListQueueTags" {
+			return nil, &awstest.APIError{Code: "AccessDenied", Message: "sqs:ListQueueTags"}
+		}
+		return svc.handle(op, in)
+	}})
+	_, err := CreatePoolQueue(context.Background(), cfg, sqs.NewFromConfig(cfg), "llama", 900)
+	if err == nil || !strings.Contains(err.Error(), "needs sqs:ListQueueTags") || svc.create != nil {
+		t.Errorf("CreatePoolQueue = %v (CreateQueue %+v); want it stopped, naming sqs:ListQueueTags", err, svc.create)
 	}
 }
 
@@ -155,13 +211,14 @@ func TestCreateQueue_AccessDeniedCreatesUntagged(t *testing.T) {
 // would fail QueueAlreadyExists; the untagged retry then gets the queue and
 // TagQueue tags it.
 func TestCreateQueue_AlreadyExistsRetriesUntagged(t *testing.T) {
-	svc := &sqsService{createErrs: []error{&sqstypes.QueueNameExists{Message: awssdk.String("tags differ")}}, tags: map[string]string{}}
+	svc := &sqsService{createErrs: []error{&sqstypes.QueueNameExists{Message: awssdk.String("tags differ")}},
+		exists: true, tags: map[string]string{tags.ManagedBy: "calque"}}
 	cfg := awstest.Config(awstest.Services{"SQS": svc.handle})
 	if _, err := CreatePoolQueue(context.Background(), cfg, sqs.NewFromConfig(cfg), "llama", 900); err != nil {
 		t.Fatal(err)
 	}
-	if len(svc.tagged) != 1 || !tags.IsManagedBy(svc.tagged[0], tags.ToolCalque) {
-		t.Errorf("TagQueue calls = %v, want one adding calque's set", svc.tagged)
+	if len(svc.tagged) != 1 || svc.tagged[0][tags.Scope] != "pool:llama" {
+		t.Errorf("TagQueue calls = %v, want one adding the rest of calque's set", svc.tagged)
 	}
 }
 
@@ -222,12 +279,44 @@ func TestEnsureWorkerProfile_SpawnCreatesTheRoleTagged(t *testing.T) {
 	}
 }
 
-// TestEnsureWorkerProfile_TagsAnOlderRole: a calque-fleet-worker role an
-// older calque created has only spawn's tags; spawn reuses it without
-// tagging, so calque converges it.
-func TestEnsureWorkerProfile_TagsAnOlderRole(t *testing.T) {
+// TestEnsureWorkerProfile_RefusesARoleNotCalques (calque#266, calque#230),
+// through the real spawn v0.186.0 CreateOrGetInstanceProfile: a shared worker
+// role and profile whose managed-by names another tool, or that carry only
+// spawn's legacy tags (an older calque's, no longer adopted by its name), are
+// refused before spawn runs. Nothing is written to IAM: no tag, no boundary,
+// no policy, and no queue grant.
+func TestEnsureWorkerProfile_RefusesARoleNotCalques(t *testing.T) {
+	for what, seeded := range map[string]map[string]string{
+		"another tool's":      {tags.ManagedBy: string(tags.ToolLagotto)},
+		"spawn's legacy only": {"spawn:managed": "true"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := awstest.NewIAM()
+			f.SeedRole(FleetWorkerRoleName, seeded)
+			cfg, _ := iamConfig(t, f)
+			g := fleetWorkerGrant(testAccount, FleetCreateConfig{RunID: "r1", Region: "us-east-1", ManifestBucket: "m", ResultsBucket: "r"})
+			_, err := ensureWorkerProfile(context.Background(), spawnaws.NewClientFromConfig(cfg), iam.NewFromConfig(cfg), g)
+			if !errors.Is(err, calquetags.ErrNotCalques) || !strings.Contains(err.Error(), "IAM role "+FleetWorkerRoleName) {
+				t.Fatalf("ensureWorkerProfile = %v, want a refusal naming %s", err, FleetWorkerRoleName)
+			}
+			for _, op := range f.Ops() {
+				if !strings.HasPrefix(op, "Get") && !strings.HasPrefix(op, "List") {
+					t.Errorf("IAM %s on a role that is not calque's", op)
+				}
+			}
+			if got := f.RoleTags(FleetWorkerRoleName); len(got) != len(seeded) {
+				t.Errorf("role tags = %v, want them as seeded (%v)", got, seeded)
+			}
+		})
+	}
+}
+
+// TestEnsureWorkerProfile_TagsCalquesOlderRole: a calque-fleet-worker role
+// of calque's that an older calque tagged only managed-by=calque is reused by
+// spawn without tagging, so calque adds the rest of its set.
+func TestEnsureWorkerProfile_TagsCalquesOlderRole(t *testing.T) {
 	f := awstest.NewIAM()
-	f.SeedRole(FleetWorkerRoleName, map[string]string{"spawn:managed": "true"})
+	f.SeedRole(FleetWorkerRoleName, map[string]string{tags.ManagedBy: "calque"})
 	cfg, _ := iamConfig(t, f)
 	g := fleetWorkerGrant(testAccount, FleetCreateConfig{RunID: "r1", Region: "us-east-1", ManifestBucket: "m", ResultsBucket: "r"})
 	if _, err := ensureWorkerProfile(context.Background(), spawnaws.NewClientFromConfig(cfg), iam.NewFromConfig(cfg), g); err != nil {
