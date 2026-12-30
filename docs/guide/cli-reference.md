@@ -415,15 +415,17 @@ It does nothing in spore.host's own infra account.
 With `SPORE_LASTMILE=reap` it finishes such a teardown instead, if it can
 carry it to the end:
 
-- It plans only what the teardown left in the lease's own scope: calque's
-  IAM roles, instance profiles and queue grants, each tagged
-  `spore-host:managed-by=calque` and not `spore-host:role=service`. It
-  reads every enabled region at once to see what uses them, and does not
-  read AMIs, snapshots or S3. It never deletes an instance, an AMI, a
-  snapshot, an S3 object, a queue or `calque-nfs-sg`. If the teardown left
-  a queue, `calque-nfs-sg` or a live calque instance, or anything else it
-  would delete or refuse as in use in a region, the last mile reports it
-  and claims nothing. Finish it with
+- It plans everything the teardown left, in every enabled region, under
+  calque's one account-wide lease (spore-host/libs#119): calque's IAM
+  roles, instance profiles and queue grants, its queues and
+  `calque-nfs-sg`, each tagged `spore-host:managed-by=calque` and not
+  `spore-host:role=service`. It does not read AMIs, snapshots or S3, and
+  never deletes an instance, an AMI, a snapshot or an S3 object. It
+  finishes a teardown that left IAM or `calque-nfs-sg`. If the teardown
+  left a queue it reports it and claims nothing, since SQS has no dry run
+  and the last mile cannot check without deleting that your credentials
+  may delete the queue (spore-host/libs#121). It also claims nothing while
+  a calque instance is live or anything else is in use. Finish it with
   `calque footprint --all-regions -o json | calque teardown --plan - --mode reap`.
 - Before it claims the lease it re-checks every row as teardown does, and
   checks, changing nothing, that your credentials may make every delete

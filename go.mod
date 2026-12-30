@@ -18,7 +18,7 @@ require (
 	github.com/aws/smithy-go v1.30.1
 	github.com/spore-host/cohort v0.2.0
 	github.com/spore-host/lagotto v0.74.0
-	github.com/spore-host/libs v0.65.0
+	github.com/spore-host/libs v0.66.0
 	github.com/spore-host/spawn v0.186.0
 	github.com/spore-host/truffle v0.63.0
 	golang.org/x/tools v0.54.0

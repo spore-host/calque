@@ -204,19 +204,72 @@ func TestLastMileReapNoticeOnStderr(t *testing.T) {
 	}
 }
 
-// A teardown that left a regional row (here an idle pool queue) is reported
-// and not resumed: lastmile would finish the lease over the queue, which its
-// global scope does not plan.
-func TestLastMileReapLeavesRegionalResidue(t *testing.T) {
+// A teardown that left an idle pool queue is planned in full, the queue with
+// the IAM (AccountWideLease, libs#119), and not resumed: SQS has no dry run,
+// so the queue's delete cannot be probed, and lastmile claims nothing it
+// cannot tell it may finish (libs#121).
+func TestLastMileReapLeavesAQueue(t *testing.T) {
 	w := newReapWorld(t, fpAccount())
 	w.seedStaleTeardown(t)
 	realMain([]string{"pool", "list"}, w.env(), w.command(0))
 	w.wantUntouched(t, "calque-teardown")
 	log := w.logText()
-	for _, want := range []string{"1 regional row(s)", calquefootprint.PoolQueueName("m"), "not claimed"} {
+	for _, want := range []string{"would delete " + calquefootprint.TypeQueue, calquefootprint.PoolQueueName("m"), "not claimed", "SQS has no dry run"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("log lacks %q:\n%s", want, log)
 		}
+	}
+}
+
+// A teardown that stopped with calque-nfs-sg left in another region, beside
+// its IAM, is finished: the global scope's plan holds the group too
+// (AccountWideLease, libs#119), so the lease is finished only once the group
+// is deleted; a calque-nfs-sg still in use, and a group not calque's, are
+// left.
+func TestLastMileReapFinishesARegionalSecurityGroup(t *testing.T) {
+	a := lmIAMAccount("us-east-1", "us-west-2")
+	a.AddSecurityGroup("us-west-2", "sg-0bbb", calquefootprint.NFSSecurityGroupName, "vpc-2", fpTags("vpc:vpc-2"))
+	a.AddSecurityGroup("us-west-2", "sg-0ccc", "lab-sg", "vpc-2", map[string]string{"owner": "user"})
+	w := newReapWorld(t, a)
+	w.seedStaleTeardown(t)
+	realMain([]string{"pool", "list"}, w.env(), w.command(0))
+	log := w.logText()
+	if a.HasGroup("us-west-2", "sg-0bbb") {
+		t.Errorf("calque-nfs-sg is left:\n%s", log)
+	}
+	if !a.HasGroup("us-west-2", "sg-0ccc") {
+		t.Error("a group not calque's was deleted")
+	}
+	for _, gone := range []string{lmRealRun, calquefootprint.PoolWorkerRole} {
+		if a.HasRole(gone) || a.HasProfile(gone) {
+			t.Errorf("%s (role or profile) is left:\n%s", gone, log)
+		}
+	}
+	if it, ok := w.leaseItem(t); ok {
+		t.Errorf("the lease item is left: %+v", it.Lease)
+	}
+	if !strings.Contains(log, "lease finished") {
+		t.Errorf("no lease finish in the log:\n%s", log)
+	}
+	for _, op := range a.Ops() {
+		if strings.HasPrefix(op, "EC2:") && !strings.Contains(op, "sg-0bbb") {
+			t.Errorf("unexpected EC2 change %q", op)
+		}
+	}
+}
+
+// A calque-nfs-sg in use (an ENI holds it) in another region keeps the
+// whole lease: nothing is claimed, and nothing changes.
+func TestLastMileReapKeepsTheLeaseOverAGroupInUse(t *testing.T) {
+	a := lmIAMAccount("us-east-1", "us-west-2")
+	a.AddSecurityGroup("us-west-2", "sg-0aaa", calquefootprint.NFSSecurityGroupName, "vpc-1", fpTags("vpc:vpc-1"))
+	a.AddENI("us-west-2", "eni-1", "sg-0aaa")
+	w := newReapWorld(t, a)
+	w.seedStaleTeardown(t)
+	realMain([]string{"pool", "list"}, w.env(), w.command(0))
+	w.wantUntouched(t, "calque-teardown")
+	if log := w.logText(); !strings.Contains(log, "not claimed") || !strings.Contains(log, "sg-0aaa") {
+		t.Errorf("the group in use is not why nothing was claimed:\n%s", log)
 	}
 }
 
@@ -323,13 +376,28 @@ func TestLastMileGuard(t *testing.T) {
 	if err := lastMileGuard(fpAcct, role(nil)); err != nil {
 		t.Fatalf("calque's idle role refused: %v", err)
 	}
+	// The regional rows of calque's account-wide lease (libs#119) pass it.
+	for name, r := range map[string]footprint.Resource{
+		"queue": role(func(r *footprint.Resource) {
+			r.Type, r.Region, r.Name = calquefootprint.TypeQueue, "us-east-1", calquefootprint.PoolQueueName("m")
+			r.ARN = "arn:aws:sqs:us-east-1:" + fpAcct + ":" + r.Name
+		}),
+		"calque-nfs-sg": role(func(r *footprint.Resource) {
+			r.Type, r.Region, r.Name = calquefootprint.TypeSecurityGroup, "us-west-2", calquefootprint.NFSSecurityGroupName
+			r.ARN = "arn:aws:ec2:us-west-2:" + fpAcct + ":security-group/sg-0bbb"
+		}),
+	} {
+		if err := lastMileGuard(fpAcct, r); err != nil {
+			t.Errorf("calque's idle %s refused: %v", name, err)
+		}
+	}
 	for name, c := range map[string]struct {
 		account string
 		r       footprint.Resource
 	}{
-		"infra account": {lifecyclemark.InfraAccountID, role(nil)},
-		"queue":         {fpAcct, role(func(r *footprint.Resource) { r.Type, r.Region = calquefootprint.TypeQueue, "us-east-1" })},
-		"security group": {fpAcct, role(func(r *footprint.Resource) {
+		"infra account":                   {lifecyclemark.InfraAccountID, role(nil)},
+		"a queue not named like calque's": {fpAcct, role(func(r *footprint.Resource) { r.Type, r.Region = calquefootprint.TypeQueue, "us-east-1" })},
+		"a group not named like calque's": {fpAcct, role(func(r *footprint.Resource) {
 			r.Type, r.Region = calquefootprint.TypeSecurityGroup, "us-east-1"
 		})},
 		"instance": {fpAcct, role(func(r *footprint.Resource) { r.Type, r.Region = calquefootprint.TypeInstance, "us-east-1" })},

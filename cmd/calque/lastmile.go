@@ -431,11 +431,14 @@ func lastMileLifecycle(cfg aws.Config, mode lastmile.Mode, env lastMileEnv) (*li
 // region (calque#254), whose table, outside the aws partition, the last mile
 // does not read.
 //
-// lastmile plans a scope's own rows: the global scope's are IAM (roles,
-// instance profiles, queue grants). A teardown that left a queue or
-// calque-nfs-sg behind is therefore reported and never resumed here
-// (lastMilePlanner.footprint), since the lease would be finished over what the
-// plan left out; `calque teardown` finishes it.
+// calque's lease is account-wide (AccountWideLease, libs#119): the global
+// scope's plan is every row of the footprint, IAM (roles, instance profiles,
+// queue grants) and the regional queues and calque-nfs-sg alike, so a
+// resume never finishes the lease over a row its plan left out. A teardown
+// that left calque-nfs-sg is finished here. One that left a queue is
+// reported and not resumed: SQS has no dry run, so a queue's delete cannot
+// be probed (footprint.ErrNoProbe), and lastmile claims nothing it cannot
+// tell it may finish; `calque teardown` finishes it.
 //
 // FullVisibility is false. calque's idleness belongs to its backstop, the
 // spawn reaper's calque module (spawn#1654), and calque's footprint does not
@@ -453,20 +456,22 @@ func lastMileOptions(cfg aws.Config, account string, mode lastmile.Mode, budget 
 		d = lastMileReapDeleter{p}
 	}
 	return lastmile.Options{
-		Tool:           calquefootprint.Tool,
-		Account:        account,
-		Regions:        []string{defaultLeaseRegion},
-		Lifecycle:      lc,
-		Footprint:      p.footprint,
-		Deleter:        d,
-		Patterns:       calquefootprint.Patterns(),
-		Residue:        nil,
-		FullVisibility: false,
-		Mode:           mode,
-		Now:            env.now,
-		StatePath:      env.statePath,
-		Budget:         budget,
-		Logf:           env.debugf,
+		Tool:      calquefootprint.Tool,
+		Account:   account,
+		Regions:   []string{defaultLeaseRegion},
+		Lifecycle: lc,
+		Footprint: p.footprint,
+		Deleter:   d,
+		Patterns:  calquefootprint.Patterns(),
+		Residue:   nil,
+		// One lease, the global scope's, over every row (libs#119).
+		AccountWideLease: true,
+		FullVisibility:   false,
+		Mode:             mode,
+		Now:              env.now,
+		StatePath:        env.statePath,
+		Budget:           budget,
+		Logf:             env.debugf,
 	}
 }
 
@@ -523,11 +528,9 @@ func (p *lastMilePlanner) clock() time.Time {
 	return time.Now()
 }
 
-// footprint is the residue-only read (calquefootprint.ResumeInventory), with
-// a warning added when a row the global scope does not plan would still be
-// acted on by calque's teardown (regionalResidue): lastmile claims no lease
-// over a footprint with warnings, so such a teardown is reported, not
-// resumed.
+// footprint is the residue-only read (calquefootprint.ResumeInventory): IAM
+// and every enabled region's queues, calque-nfs-sg and instances, all of it
+// planned by the global scope (AccountWideLease).
 func (p *lastMilePlanner) footprint(ctx context.Context) (*footprint.Report, error) {
 	ctx, cancel := context.WithDeadline(ctx, p.readBy)
 	defer cancel()
@@ -546,50 +549,7 @@ func (p *lastMilePlanner) footprint(ctx context.Context) (*footprint.Report, err
 	for _, n := range fp.Notes {
 		safeDebugf(p.logf, "lastmile: footprint: %s", n)
 	}
-	rep := fp.Report
-	if w := regionalResidue(rep.Resources); w != "" {
-		rep.Warnings = append(rep.Warnings, w)
-	}
-	return rep, nil
-}
-
-// regionalResidueNames is the most rows regionalResidue names.
-const regionalResidueNames = 5
-
-// regionalResidue is the warning naming the rows outside the global scope
-// that calque's teardown would delete, or refuse as in use, or "" if there
-// are none. lastmile plans only a scope's own rows, and calque's lease is
-// the global scope's, so a resume would finish the lease without them; the
-// teardown that left them must finish instead. AMIs, snapshots and S3 are
-// not in the footprint: teardown keeps the first two, and no S3 object is
-// ever the last mile's.
-func regionalResidue(rows []footprint.Resource) string {
-	var names []string
-	n := 0
-	for _, r := range rows {
-		if r.Region == calquefootprint.RegionGlobal {
-			continue
-		}
-		ok, why := footprint.Deletable(r, calquefootprint.Tool, calquefootprint.Patterns())
-		if !ok && why != footprint.ReasonInUse {
-			continue
-		}
-		n++
-		if len(names) < regionalResidueNames {
-			names = append(names, fmt.Sprintf("%s %s in %s", r.Type, r.Name, r.Region))
-		}
-	}
-	if n == 0 {
-		return ""
-	}
-	more := ""
-	if n > len(names) {
-		more = fmt.Sprintf(" and %d more", n-len(names))
-	}
-	return fmt.Sprintf("%d regional row(s) a calque teardown would still delete or refuse as in use: %s%s. "+
-		"The last mile resumes calque's account-wide lease only over the global scope's rows (IAM), so it would finish "+
-		"the lease without these: it claims nothing; `calque footprint --all-regions -o json | calque teardown --plan - --mode reap` finishes it",
-		n, strings.Join(names, ", "), more)
+	return fp.Report, nil
 }
 
 // timeLimited is err, or errLastMilePlanTime if ctx's deadline caused it.
@@ -629,14 +589,17 @@ func (lastMileDeleter) Delete(context.Context, footprint.Resource) error {
 	return errLastMileReportOnly
 }
 
-// lastMileReapTypes are what the last mile deletes: the global scope's rows
-// of calque's teardown. Queues and calque-nfs-sg are regional, and so never
-// in its plan; instances, AMIs, snapshots and S3 objects are never deleted
-// by teardown at all.
+// lastMileReapTypes are what the last mile deletes: the rows of calque's
+// teardown that ResumeInventory lists, IAM and the regional queues and
+// calque-nfs-sg (a queue's delete cannot be probed, so a plan that would
+// delete one is never claimed: libs#121). Instances, AMIs, snapshots and S3
+// objects are never deleted by teardown at all.
 var lastMileReapTypes = map[string]bool{
 	calquefootprint.TypeRole:            true,
 	calquefootprint.TypeInstanceProfile: true,
 	calquefootprint.TypeRolePolicy:      true,
+	calquefootprint.TypeQueue:           true,
+	calquefootprint.TypeSecurityGroup:   true,
 }
 
 // lastMileReapDeleter is reap mode's Deleter: calque's own (NewAccountDeleter:
@@ -683,8 +646,9 @@ func (d lastMileReapDeleter) guard(r footprint.Resource) error {
 
 // lastMileGuard refuses (a footprint.RefusalError) a delete by the last mile
 // that calque's rules forbid, whatever the plan says: anything in
-// spore.host's infra account; any type but the global scope's IAM rows
-// (lastMileReapTypes), so never an instance, AMI, snapshot or S3 object; and
+// spore.host's infra account; any type but the teardown's IAM, queues and
+// calque-nfs-sg (lastMileReapTypes), so never an instance, AMI, snapshot or
+// S3 object; and
 // any row footprint.Deletable refuses: one not tagged
 // spore-host:managed-by=calque, claimed by another tool, tagged
 // spore-host:role=service or permanent, user data, in use, or not named like
@@ -696,7 +660,7 @@ func lastMileGuard(account string, r footprint.Resource) error {
 	case account == lifecyclemark.InfraAccountID:
 		return footprint.Refuse(fmt.Sprintf("the last mile deletes nothing in spore.host's infra account %s", account))
 	case !lastMileReapTypes[r.Type]:
-		return footprint.Refuse(fmt.Sprintf("the last mile deletes only calque's IAM roles, instance profiles and queue grants, not %s", r.Type))
+		return footprint.Refuse(fmt.Sprintf("the last mile deletes only calque's IAM roles, instance profiles, queue grants, queues and calque-nfs-sg, not %s", r.Type))
 	}
 	if ok, why := footprint.Deletable(r, calquefootprint.Tool, calquefootprint.Patterns()); !ok {
 		return footprint.Refuse(why)
