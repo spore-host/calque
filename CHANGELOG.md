@@ -9,6 +9,18 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Changed
+
+- **`github.com/spore-host/libs` v0.62.0 → v0.64.0** (spore-host/libs#87,
+  step 4). `footprint.Deletable` now refuses a resource another tool also
+  claims, and names that tool ("also claimed by <tool> (<key>)").
+  `spore-host:managed-by` is the claim; another tool's legacy tag counts only
+  on a resource with no `managed-by`. Nothing calque deleted before is kept
+  now: a real-run role or profile tagged `managed-by=calque` that still
+  carries spawn's legacy `spawn:managed`/`spawn:created-by` stays calque's to
+  delete. Only the reason a `teardown` re-check gives for a row whose tags
+  changed after the plan is new.
+
 ## [0.11.0] - 2026-12-29
 
 ### Changed
