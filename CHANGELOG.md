@@ -9,6 +9,60 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Changed
+
+- **`github.com/spore-host/spawn` v0.161.0 → v0.186.0** (#264), with
+  **`github.com/spore-host/libs` v0.61.0 → v0.62.0**, the version spawn
+  v0.186.0 requires. calque's code needed no change for spawn's API. What
+  changes in calque's runs comes from spawn's `CreateOrGetInstanceProfile`,
+  which sets up the per-bucket real-run role, `calque-pool-worker` and
+  `calque-fleet-worker`:
+  - Each of those roles is capped with spawn's permissions boundary,
+    `spore-host/spawn-instance-boundary` (spawn v0.164.0): a new role at
+    create, an existing one before anything is written to it. calque's
+    instance roles need nothing the boundary leaves out (IAM writes,
+    assuming a role through STS, `organizations:*`, `account:*`). The
+    boundary must exist in the account: `spawn setup-account` creates it, or
+    the first run whose credentials may `iam:CreatePolicy`. Without it, a
+    run that creates or reuses one of these roles stops before writing to
+    it, with spawn's error naming `spawn setup-account`. The role setup also
+    calls `iam:GetPolicy` and `iam:PutRolePermissionsBoundary`.
+  - spawn attaches its spored grants as the shared managed policy
+    `spore-host/spored-baseline-policy-v<N>` (spawn v0.163.1), and writes
+    them inline only when that is refused. `calque teardown` already
+    detaches a role's managed policies and never deletes one.
+  - A role or instance profile spawn creates for calque no longer carries
+    `spawn:managed`, `spawn:created-by`, `spawn:created-at` or
+    `spawn:created` (spawn#1806). Its owner is `spore-host:managed-by=calque`
+    alone, and `spawn cleanup` and `spawn orphans` leave it alone.
+  - `docs/guide/getting-started.md` lists the boundary and the new IAM
+    calls.
+
+### Fixed
+
+- **A calque role or instance profile made before spawn v0.186.0 is no
+  longer claimed by spawn as well as calque** (#264, step 2 of
+  spore-host/libs#87). spawn's library tagged every role and profile it
+  created `spawn:managed=true` and `spawn:created-by` (with
+  `spawn:created-at` and `spawn:created`), calque's included. The next
+  command that sets up one of calque's roles (`real`, `smoke`, `ramp`,
+  `spawn-run`, `ami bake`, `fleetrun`, `pool create`, `pool scale`) removes
+  exactly those spawn keys from the role and from its profile, each when it
+  is tagged `spore-host:managed-by=calque`, with one `iam:UntagRole` or
+  `iam:UntagInstanceProfile`. A role or profile that names another tool, or
+  no tool, keeps them. A role tagged only by spawn (from before calque#227)
+  is tagged as calque's the first time, as before, and loses spawn's keys
+  the next.
+  - **New IAM:** `iam:UntagRole` on `arn:aws:iam::ACCOUNT:role/calque-*` and
+    `iam:UntagInstanceProfile` on
+    `arn:aws:iam::ACCOUNT:instance-profile/calque-*`. Without them the run
+    goes on, with a `[tags] WARNING` naming them; the role works, and
+    calque's cleanup still recognises it.
+  - `calque footprint` and `calque teardown` are unchanged. They judge a
+    role by `spore-host:managed-by=calque`, so a role still carrying
+    spawn's keys (one no command has set up since) is still deleted, and
+    teardown writes no tags.
+
 ## [0.10.0] - 2026-12-23
 
 ### Changed

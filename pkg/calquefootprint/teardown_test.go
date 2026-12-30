@@ -643,3 +643,42 @@ func TestDeleteRereadsRightBeforeTheDelete(t *testing.T) {
 		})
 	}
 }
+
+// TestTeardownToleratesSpawnsLegacyTagsOnCalqueRoles (calque#264): a
+// real-run role and profile made before spawn#1806 still carry spawn's
+// legacy ownership tags beside managed-by=calque, until calque next reuses
+// them and removes those tags (calquetags.EnsureRoleTags). One calque never
+// reuses again keeps them, and is still calque's: the footprint classes it
+// tagged and deletable, and reap deletes it without writing a tag, in report
+// mode or reap mode. The rule is libs' footprint.Deletable (v0.62.0), which
+// keys on managed-by alone; a libs release whose Deletable also refuses what
+// another tool claims (spore-host/libs#87, step 4) turns this test red.
+func TestTeardownToleratesSpawnsLegacyTagsOnCalqueRoles(t *testing.T) {
+	a := seed()
+	dual := RealRunRolePrefix + "00000000000000bb"
+	tg := calqueTags("bucket:old")
+	tg["spawn:managed"], tg["spawn:created-by"] = "true", "spawn"
+	tg["spawn:created-at"], tg["spawn:created"] = "2026-11-01T10:00:00Z", "2026-11-01T10:00:00Z"
+	a.AddRole(dual, tg, old, nil, ssmPolicy, sporedPolicy)
+
+	fp, c := inventory(t, a)
+	for _, typ := range []string{TypeRole, TypeInstanceProfile} {
+		if r := find(t, fp, typ, dual); r.Ownership != footprint.OwnershipTagged || !r.Deletable || r.Class != footprint.ClassLitter {
+			t.Errorf("%s %s: ownership %s class %s deletable %v (%s); want tagged litter, deletable", typ, dual, r.Ownership, r.Class, r.Deletable, r.Reason)
+		}
+	}
+	res := execute(t, a, fp, c, footprint.ModeReap)
+	for _, typ := range []string{TypeRole, TypeInstanceProfile} {
+		if got := outcome(t, res, typ, dual).Outcome; got != footprint.OutcomeDeleted {
+			t.Errorf("%s %s: %s, want deleted", typ, dual, got)
+		}
+	}
+	if a.HasRole(dual) || a.HasProfile(dual) {
+		t.Errorf("%s or its profile survived", dual)
+	}
+	for _, op := range a.Ops() {
+		if strings.Contains(op, "Tag") {
+			t.Errorf("teardown wrote a tag: %q", op)
+		}
+	}
+}

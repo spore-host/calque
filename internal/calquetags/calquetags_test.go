@@ -3,8 +3,10 @@ package calquetags
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -199,7 +201,9 @@ func TestPutObject_OtherErrorsAreReturned(t *testing.T) {
 
 // TestEnsureRoleTags_ConvergesAnOlderRole: a role and profile an older
 // calque created carry only spawn's tags. EnsureRoleTags adds the calque set
-// to both; a second call writes nothing.
+// to both and, since they were not read as calque's, leaves spawn's. The next
+// call reads them as calque's and removes spawn's legacy key (calque#264),
+// tagging nothing; a third writes nothing.
 func TestEnsureRoleTags_ConvergesAnOlderRole(t *testing.T) {
 	f := awstest.NewIAM()
 	f.SeedRole("calque-pool-worker", map[string]string{"spawn:managed": "true"})
@@ -218,9 +222,27 @@ func TestEnsureRoleTags_ConvergesAnOlderRole(t *testing.T) {
 	if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0.Add(time.Hour))); err != nil {
 		t.Fatal(err)
 	}
+	var writes []string
 	for _, op := range f.Ops()[before:] {
-		if strings.HasPrefix(op, "Tag") {
-			t.Errorf("second EnsureRoleTags called %s; want reads only", op)
+		if !strings.HasPrefix(op, "Get") {
+			writes = append(writes, op)
+		}
+	}
+	if strings.Join(writes, ",") != "UntagRole,UntagInstanceProfile" {
+		t.Errorf("second EnsureRoleTags wrote %v; want only the removal of spawn's key", writes)
+	}
+	for _, got := range []map[string]string{f.RoleTags("calque-pool-worker"), f.ProfileTags("calque-pool-worker")} {
+		if _, ok := got["spawn:managed"]; ok || !tags.IsManagedBy(got, tags.ToolCalque) {
+			t.Errorf("tags = %v, want calque's set without spawn:managed", got)
+		}
+	}
+	before = len(f.Ops())
+	if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0.Add(2*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range f.Ops()[before:] {
+		if !strings.HasPrefix(op, "Get") {
+			t.Errorf("third EnsureRoleTags called %s; want reads only", op)
 		}
 	}
 	if got := f.RoleTags("calque-pool-worker")[tags.Created]; got != "2026-11-16T10:00:00Z" {
@@ -233,6 +255,146 @@ func TestEnsureRoleTags_ReportsFailure(t *testing.T) {
 		return nil, &awstest.APIError{Code: "AccessDenied", Message: op}
 	}})
 	if err := EnsureRoleTags(context.Background(), iam.NewFromConfig(cfg), "r", For("", t0)); err == nil || !IsAccessDenied(err) {
+		t.Errorf("EnsureRoleTags = %v, want the AccessDenied", err)
+	}
+}
+
+// legacy is spawn's legacy ownership set (spawnLegacyKeys), as spawn's
+// library stamped it on every role and profile it created before spawn
+// v0.186.0.
+func legacy() map[string]string {
+	return map[string]string{
+		"spawn:managed": "true", "spawn:created-by": "spawn",
+		"spawn:created-at": "2026-11-01T10:00:00Z", "spawn:created": "2026-11-01T10:00:00Z",
+	}
+}
+
+func with(m map[string]string, more ...map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, x := range append([]map[string]string{m}, more...) {
+		for k, v := range x {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// untagCalls returns the UntagRole/UntagInstanceProfile inputs h saw.
+type untagCalls struct {
+	mu      sync.Mutex
+	role    [][]string
+	profile [][]string
+}
+
+func (u *untagCalls) wrap(h awstest.Handler) awstest.Handler {
+	return func(op string, in any) (any, error) {
+		u.mu.Lock()
+		switch v := in.(type) {
+		case *iam.UntagRoleInput:
+			u.role = append(u.role, v.TagKeys)
+		case *iam.UntagInstanceProfileInput:
+			u.profile = append(u.profile, v.TagKeys)
+		}
+		u.mu.Unlock()
+		return h(op, in)
+	}
+}
+
+// TestEnsureRoleTags_RemovesSpawnsLegacyTagsFromCalqueRoles (calque#264,
+// spore-host/libs#87 step 2): a role and profile tagged managed-by=calque
+// that still carry spawn's legacy ownership keys lose exactly the keys each
+// carries, in one call each, and keep every other tag. A second call writes
+// nothing.
+func TestEnsureRoleTags_RemovesSpawnsLegacyTagsFromCalqueRoles(t *testing.T) {
+	f := awstest.NewIAM()
+	const name = "calque-real-run-0123456789abcdef"
+	calque := with(For(BucketScope("b"), t0), map[string]string{"cost-center": "ml", "spawn:last-launch": "kept"})
+	f.SeedRole(name, with(calque, legacy()))
+	// The profile carries only spawn's pair.
+	f.SeedProfileTags(name, with(calque, map[string]string{"spawn:managed": "true", "spawn:created-by": "spawn"}))
+	var u untagCalls
+	c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": u.wrap(f.Handle)}))
+	if err := EnsureRoleTags(context.Background(), c, name, For(BucketScope("b"), t0.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(u.role), "[[spawn:managed spawn:created-by spawn:created-at spawn:created]]"; got != want {
+		t.Errorf("UntagRole keys = %s, want %s", got, want)
+	}
+	if got, want := fmt.Sprint(u.profile), "[[spawn:managed spawn:created-by]]"; got != want {
+		t.Errorf("UntagInstanceProfile keys = %s, want %s", got, want)
+	}
+	for what, got := range map[string]map[string]string{"role": f.RoleTags(name), "profile": f.ProfileTags(name)} {
+		if !reflect.DeepEqual(got, calque) {
+			t.Errorf("%s tags = %v, want exactly %v", what, got, calque)
+		}
+	}
+	before := len(f.Ops())
+	if err := EnsureRoleTags(context.Background(), c, name, For(BucketScope("b"), t0.Add(2*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range f.Ops()[before:] {
+		if strings.HasPrefix(op, "Tag") || strings.HasPrefix(op, "Untag") {
+			t.Errorf("second EnsureRoleTags called %s; want reads only", op)
+		}
+	}
+}
+
+// TestEnsureRoleTags_LeavesOtherToolsAndUnmanagedRolesSpawnTags: only a role
+// or profile read as managed-by=calque loses spawn's keys. One that another
+// tool's managed-by names, or that has no managed-by at all (an older
+// calque's, carrying only spawn's tags), keeps them: no Untag call is made.
+// (calque's own set is still converged onto both, as calque#227 does; that is
+// unchanged here.)
+func TestEnsureRoleTags_LeavesOtherToolsAndUnmanagedRolesSpawnTags(t *testing.T) {
+	for name, seeded := range map[string]map[string]string{
+		"other tool": with(legacy(), map[string]string{tags.ManagedBy: string(tags.ToolLagotto)}),
+		"unmanaged":  legacy(),
+		"shared":     with(legacy(), map[string]string{tags.ManagedBy: string(tags.ToolShared)}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := awstest.NewIAM()
+			f.SeedRole("calque-pool-worker", seeded)
+			var u untagCalls
+			c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": u.wrap(f.Handle)}))
+			if err := EnsureRoleTags(context.Background(), c, "calque-pool-worker", For(ScopePoolWorkers, t0)); err != nil {
+				t.Fatal(err)
+			}
+			if len(u.role) != 0 || len(u.profile) != 0 {
+				t.Errorf("Untag calls role=%v profile=%v, want none", u.role, u.profile)
+			}
+			for what, got := range map[string]map[string]string{"role": f.RoleTags("calque-pool-worker"), "profile": f.ProfileTags("calque-pool-worker")} {
+				for k, v := range legacy() {
+					if got[k] != v {
+						t.Errorf("%s tag %s = %q, want spawn's %q kept", what, k, got[k], v)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestWarnRoleTags_RefusedUntagWarnsAndContinues: a refused UntagRole or
+// UntagInstanceProfile is a warning naming both permissions, apart from the
+// tagging one, and the tagging still happens.
+func TestWarnRoleTags_RefusedUntagWarnsAndContinues(t *testing.T) {
+	warn := resetObjectTagging(t)
+	f := awstest.NewIAM()
+	f.SeedRole("calque-fleet-worker", with(For(ScopeFleetWorkers, t0), legacy()))
+	f.SeedProfileTags("calque-fleet-worker", with(map[string]string{tags.ManagedBy: "calque"}, legacy()))
+	f.Refuse("UntagRole", &awstest.APIError{Code: "AccessDenied", Message: "iam:UntagRole"})
+	f.Refuse("UntagInstanceProfile", &awstest.APIError{Code: "AccessDenied", Message: "iam:UntagInstanceProfile"})
+	c := iam.NewFromConfig(awstest.Config(awstest.Services{"IAM": f.Handle}))
+	WarnRoleTags(context.Background(), c, "calque-fleet-worker", For(ScopeFleetWorkers, t0))
+	out := warn.String()
+	if strings.Count(out, "[tags] WARNING") != 1 || !strings.Contains(out, "needs iam:UntagRole and iam:UntagInstanceProfile") ||
+		!strings.Contains(out, "remove spawn:managed, spawn:created-by, spawn:created-at, spawn:created from role calque-fleet-worker") ||
+		!strings.Contains(out, "from instance profile calque-fleet-worker") {
+		t.Errorf("warning = %q, want one naming the untag permissions, the keys, the role and the profile", out)
+	}
+	if got := f.ProfileTags("calque-fleet-worker"); got[tags.Scope] != ScopeFleetWorkers || got["spawn:managed"] != "true" {
+		t.Errorf("profile tags = %v, want calque's set added and spawn's keys left", got)
+	}
+	if err := EnsureRoleTags(context.Background(), c, "calque-fleet-worker", For(ScopeFleetWorkers, t0)); err == nil || !IsAccessDenied(err) {
 		t.Errorf("EnsureRoleTags = %v, want the AccessDenied", err)
 	}
 }

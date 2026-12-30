@@ -141,13 +141,15 @@ func WorkerRoleTags(role string, now time.Time) map[string]string {
 //
 // calque#227: spawn tags the role and profile (WorkerRoleTags) only when it
 // creates them, so they are then brought up to date on every call, which
-// tags a role an older calque created; failing to tag is a warning.
+// tags a role an older calque created, and removes the spawn:* ownership keys
+// spawn before v0.186.0 stamped on them (calque#264); failing to tag is a
+// warning.
 func ensureWorkerProfile(ctx context.Context, profiles instanceProfileEnsurer, iamc IAMAPI, g workerGrant) (string, error) {
 	now := time.Now()
 	profile, err := profiles.CreateOrGetInstanceProfile(ctx, spawnaws.IAMRoleConfig{
 		RoleName:      g.Role,
 		TrustServices: []string{"ec2"},
-		Tags:          WorkerRoleTags(g.Role, now), // a fresh map: spawn adds its spawn:* keys to it
+		Tags:          WorkerRoleTags(g.Role, now), // a fresh map (spawn before #1806 added its spawn:* keys to it)
 	})
 	if err != nil {
 		return "", fmt.Errorf("set up worker IAM instance profile: %w", err)
