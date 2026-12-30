@@ -9,6 +9,16 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`calque teardown --mode reap` refuses spore.host's infra account**
+  (#273). With credentials for 966362334030 it now stops before it reads the
+  lease or deletes anything, even with `--yes` and `--i-understand-no-lease`. `--mode
+  report` still lists the plan there. The last mile already refused that
+  account (#272). The live service there is tagged
+  `spore-host:role=service`, which teardown already kept, so this is a
+  second guard.
+
 ## [0.12.0] - 2026-12-30
 
 ### Added

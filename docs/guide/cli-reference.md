@@ -344,7 +344,9 @@ never deleted, and neither is anything it depends on.
 Source: `cmd/calque/footprint.go`. Takes a `calque footprint -o json`
 report as its plan and runs it through the shared executor
 (`libs/footprint.Execute`). The plan must be for the account the
-credentials belong to.
+credentials belong to. `--mode reap` is refused in spore.host's own infra
+account (966362334030), before anything is read or written there;
+`--mode report` still runs.
 
 | Flag | Default | Meaning |
 |---|---|---|

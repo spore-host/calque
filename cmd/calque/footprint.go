@@ -301,6 +301,12 @@ func runTeardown(ctx context.Context, o teardownOpts, env teardownEnv) error {
 	if rep.Account != account {
 		return fmt.Errorf("plan is for account %q, but these credentials are for %s", rep.Account, account)
 	}
+	if o.mode == footprint.ModeReap && account == lifecyclemark.InfraAccountID {
+		// calque#273: spore.host's own infra account runs the live service,
+		// and calque's teardown deletes nothing there, whatever the plan
+		// says. The last mile refuses it the same way (lastMileGuard).
+		return fmt.Errorf("refusing to reap in %s, spore.host's infra account: calque's teardown never deletes there; --mode report still lists the plan", account)
+	}
 	if o.mode == footprint.ModeReap && !o.yes {
 		return errors.New("refusing to reap: pass --yes (deletes every deletable resource in the plan that is still idle)")
 	}

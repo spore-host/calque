@@ -16,6 +16,7 @@ import (
 	"github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/calque/internal/awstest"
+	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 )
 
@@ -216,6 +217,29 @@ func TestTeardownReapNeedsYes(t *testing.T) {
 	}
 	if len(tr.acct.Ops()) > 0 {
 		t.Error("deleted without --yes")
+	}
+}
+
+// calque#273: no reap in spore.host's infra account, even with --yes and a
+// plan for it; report mode still lists the plan there.
+func TestTeardownReapRefusesTheInfraAccount(t *testing.T) {
+	tr := newTeardownRun()
+	tr.acct.ID = lifecyclemark.InfraAccountID
+	plan := footprintJSON(t, tr.acct)
+	for _, args := range [][]string{{"--mode", "reap", "--yes"}, {"--mode", "reap", "--yes", "--" + noLeaseFlag}} {
+		err := tr.run(t, plan, args...)
+		if err == nil || !strings.Contains(err.Error(), "infra account") {
+			t.Errorf("%v in the infra account: %v", args, err)
+		}
+	}
+	if ops := tr.acct.Ops(); len(ops) > 0 {
+		t.Errorf("reaped in the infra account: %v", ops)
+	}
+	if n := tr.dynamo.Calls("UpdateItem") + tr.dynamo.Calls("CreateTable") + tr.dynamo.Calls("TransactWriteItems"); n > 0 {
+		t.Errorf("touched the lease table %d time(s)", n)
+	}
+	if err := tr.run(t, plan); err != nil {
+		t.Errorf("report mode in the infra account: %v", err)
 	}
 }
 
