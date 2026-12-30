@@ -408,8 +408,8 @@ github.com/spore-host/cohort v0.2.0 h1:PGKkYawNzymE6jPebRqsZHK9X/m2UVYupujMnIdK8
 github.com/spore-host/cohort v0.2.0/go.mod h1:sNMWDccvNp3Qso8ZVMcOvJTJ8GC/QY9LDUYQK1zYWLc=
 github.com/spore-host/lagotto v0.74.0 h1:hWkyZ5KMy/BGDXDqGvw9tIO+Z1trMgf1DMARMZMguVY=
 github.com/spore-host/lagotto v0.74.0/go.mod h1:rNO27cbFobR7vlgInoQ0EVKh+fi0ckyISBzi5vDcXi0=
-github.com/spore-host/libs v0.62.0 h1:qQ8WClGDjhi1UZpyzOKM0Edkf/jA5ty1XFPptDv/MOw=
-github.com/spore-host/libs v0.62.0/go.mod h1:+AOnO4M18z+QS597zzdFicSxs6OX+BQ3Qf/DbgWXzt8=
+github.com/spore-host/libs v0.64.0 h1:p3lflf0fI3RViHHTWAs5Qhj0lnuAcl4Srh7qm6xsC28=
+github.com/spore-host/libs v0.64.0/go.mod h1:+AOnO4M18z+QS597zzdFicSxs6OX+BQ3Qf/DbgWXzt8=
 github.com/spore-host/spawn v0.186.0 h1:pFCHjjxD2K66cdBUiskjD681JmzPNGJofZ7t+tzmKS0=
 github.com/spore-host/spawn v0.186.0/go.mod h1:O12aIr73znPTIFvv7Jl9rPEoCKji/MtlAkJODUp/qns=
 github.com/spore-host/truffle v0.63.0 h1:WdtXNYsjCG/jWnfaVPalcnmbmQs8q4D3pgcseBw9DgY=
