@@ -151,18 +151,33 @@ Two different things need permissions, and they're easy to conflate:
    with an error saying a teardown is running: run it again once the
    teardown has finished.
 
-   **The last mile (spore-host/libs#78).** After most commands calque
-   spends a moment checking whether a calque teardown in your account was
-   left half-done, and notes what it would do about it. It only reports:
-   it deletes nothing, writes nothing to the lifecycle table, never prints
-   to stdout and never changes the exit status, and it checks at most once
-   every 6 h (its state is in `~/.spore-host/lifecycle.json`). It needs
-   `dynamodb:GetItem` and `dynamodb:Scan` on the `spore-host-lifecycle`
-   table in `us-east-1`, which none of the permissions above include; if
-   it finds a stale teardown, it also uses the `calque footprint` reads
-   above to list what that teardown would still delete. Without them it
-   skips quietly: grant those two DynamoDB reads to enable it. Set
-   `CALQUE_DEBUG=1` to see what it checked (on stderr), and
+   **The last mile (spore-host/libs#78, calque#271).** After most
+   commands calque spends a moment checking whether a calque teardown in
+   your account was left half-done, and by default notes what it would do
+   about it. It deletes nothing, writes nothing to the lifecycle table,
+   never prints to stdout and never changes the exit status, and it checks
+   at most once every 6 h (its state is in `~/.spore-host/lifecycle.json`).
+   It needs `dynamodb:GetItem` and `dynamodb:Scan` on the
+   `spore-host-lifecycle` table in `us-east-1`, which none of the
+   permissions above include; if it finds a stale teardown, it also uses
+   `ec2:DescribeRegions` and the `calque footprint` and `calque teardown`
+   reads above (all but `ec2:DescribeImages`, `ec2:DescribeSnapshots` and
+   S3) to list what that teardown would still delete. Without them it
+   skips quietly: grant those two DynamoDB reads to enable it. With
+   `SPORE_LASTMILE=reap` it finishes a stale teardown that left only IAM
+   roles, instance profiles and queue grants of calque's
+   ([CLI reference](cli-reference.md#after-a-command-the-last-mile)). That
+   needs no new action: the IAM deletes `calque teardown --mode reap`
+   makes (`iam:RemoveRoleFromInstanceProfile`, `iam:DeleteInstanceProfile`,
+   `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:DeleteRole`),
+   each first probed on a name that cannot exist and starts with the real
+   one (`calque-real-run-…-probe-<hex>`): a grant on `role/calque-*` and
+   `instance-profile/calque-*` covers the probes, one on exact names does
+   not, and then the last mile claims nothing. The lease needs
+   `dynamodb:ConditionCheckItem`, `dynamodb:UpdateItem` and
+   `dynamodb:DeleteItem` on the table. It never needs `dynamodb:PutItem`,
+   `dynamodb:CreateTable` or `dynamodb:DeleteTable`, and never calls S3.
+   Set `CALQUE_DEBUG=1` to see what it checked (on stderr), and
    `SPORE_LASTMILE=off` to turn it off.
 2. **The EC2 instance itself** gets a SEPARATE, narrower role that calque
    creates and manages for you — you never need to hand-write this one.

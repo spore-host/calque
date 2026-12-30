@@ -9,7 +9,43 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Added
+
+- **The last mile can finish an interrupted teardown** (#271). With
+  `SPORE_LASTMILE=reap`, the check after a command now resumes a calque
+  teardown whose lease went stale (an interrupted `calque teardown --mode
+  reap`, or a backstop that claimed calque's lease and stopped), when what
+  it left is calque's IAM only: real-run and worker roles, their instance
+  profiles, and queue grants, each tagged `spore-host:managed-by=calque` and
+  not `spore-host:role=service`. It re-checks every row as teardown does,
+  checks without changing anything that the caller may make every delete
+  and lease write, and claims nothing if one is refused, cannot be told, or
+  anything is in use. A teardown that left a queue, `calque-nfs-sg` or a
+  live calque instance is reported and left to `calque teardown`. It never
+  deletes an instance, AMI, snapshot or S3 object, never closes or creates
+  the `spore-host-lifecycle` table, and does nothing in spore.host's infra
+  account. After a run that removed something it prints one line to stderr.
+  The default stays `report`: an unset `SPORE_LASTMILE` deletes nothing.
+  No new IAM action: the deletes are `calque teardown`'s, and the lease
+  writes the mark's.
+- **Permission probes on calque's Deleter** (#271). Every deleter
+  `calquefootprint.NewDeleter` and `NewAccountDeleter` return is a
+  `footprint.Prober`: roles, instance profiles and queue grants are probed
+  by name on names that cannot exist, `calque-nfs-sg` with `DryRun`; queues
+  and S3 objects cannot be probed and say so, and instances, AMIs and
+  snapshots are refused.
+- **`calquefootprint.ResumeInventory`** (#271): the rows a resumed teardown
+  acts on, read with every region at once and without AMIs, snapshots or
+  S3. `DeleterOptions.ConcurrentRegions` makes a role's or profile's
+  re-check read every region at once too.
+
 ### Changed
+
+- **The last mile's budget** (#271). It still adds at most 3 s to a
+  command, except the one command in 6 h that finds a stale calque
+  teardown, which it may hold up to 30 s to plan it (and, with
+  `SPORE_LASTMILE=reap`, finish it). Between checks it makes no AWS call
+  after the command.
 
 - **`github.com/spore-host/libs` v0.62.0 → v0.64.0** (spore-host/libs#87,
   step 4). `footprint.Deletable` now refuses a resource another tool also
