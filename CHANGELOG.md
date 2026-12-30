@@ -9,6 +9,22 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Changed
+
+- **The last mile also finishes a teardown that left a queue** (libs#121,
+  libs v0.68.0). SQS has no dry run, so a queue's delete still cannot be
+  probed. But calque now vouches for it (`footprint.ErrNoProbeVouched`):
+  `DeleteQueueIfExists` confirms every SQS "does not exist" against
+  `ListQueues` (#281), so a delete that IAM refuses, or a queue the caller
+  cannot reach, fails its step instead of counting as deleted. lastmile
+  accepts the vouch only when it resumes calque's own stale teardown, and
+  only for a queue that passes the guard as planned and as read live. The
+  log names each such queue (`accepted with no probe`). A queue whose
+  delete then fails is left, and the lease is suspended, not finished, for
+  `calque teardown` or the backstop. Every other caller of `CanDelete`
+  still reads a queue as one it cannot probe. `SPORE_LASTMILE` still
+  defaults to `report` (#271).
+
 ## [0.13.0] - 2026-12-30
 
 ### Changed

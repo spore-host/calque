@@ -204,20 +204,76 @@ func TestLastMileReapNoticeOnStderr(t *testing.T) {
 	}
 }
 
-// A teardown that left an idle pool queue is planned in full, the queue with
-// the IAM (AccountWideLease, libs#119), and not resumed: SQS has no dry run,
-// so the queue's delete cannot be probed, and lastmile claims nothing it
-// cannot tell it may finish (libs#121).
-func TestLastMileReapLeavesAQueue(t *testing.T) {
-	w := newReapWorld(t, fpAccount())
+// A teardown that stopped with a queue left, beside its IAM, is finished:
+// a queue's delete cannot be probed, but calque vouches for it
+// (footprint.ErrNoProbeVouched: DeleteQueueIfExists confirms every "does not
+// exist" against ListQueues, calque#281), and lastmile accepts that when it
+// resumes calque's own stale teardown (libs#121). The log names the queue as
+// accepted with no probe.
+func TestLastMileReapFinishesAQueue(t *testing.T) {
+	a := fpAccount()
+	w := newReapWorld(t, a)
 	w.seedStaleTeardown(t)
 	realMain([]string{"pool", "list"}, w.env(), w.command(0))
-	w.wantUntouched(t, "calque-teardown")
 	log := w.logText()
-	for _, want := range []string{"would delete " + calquefootprint.TypeQueue, calquefootprint.PoolQueueName("m"), "not claimed", "SQS has no dry run"} {
+	if a.HasQueue("us-east-1", calquefootprint.PoolQueueName("m")) {
+		t.Errorf("the queue is left:\n%s", log)
+	}
+	if a.HasRole(lmRealRun) || a.HasProfile(lmRealRun) {
+		t.Errorf("%s (role or profile) is left:\n%s", lmRealRun, log)
+	}
+	if it, ok := w.leaseItem(t); ok {
+		t.Errorf("the lease item is left: %+v", it.Lease)
+	}
+	for _, want := range []string{"accepted with no probe", calquefootprint.PoolQueueName("m"), "lease finished"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("log lacks %q:\n%s", want, log)
 		}
+	}
+}
+
+// A queue's delete that fails after the claim, because IAM refuses it or
+// because SQS answers "does not exist" for a queue ListQueues still lists (a
+// queue the caller cannot reach, calque#281), is not counted as deleted: the
+// queue is left, and the lease is suspended, not finished, so the teardown
+// stays incomplete for `calque teardown` or the backstop.
+func TestLastMileReapSuspendsOverAQueueItCannotDelete(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"DeleteQueue denied", &awstest.APIError{Code: "AccessDenied", Message: "not authorized to perform: sqs:DeleteQueue"}, "sqs:DeleteQueue"},
+		{"DeleteQueue answers does not exist", &awstest.APIError{Code: "AWS.SimpleQueueService.NonExistentQueue", Message: "The specified queue does not exist."}, "still listed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := fpAccount()
+			a.Hook = func(_, _, op string, _ any) error {
+				if op == "DeleteQueue" {
+					return c.err
+				}
+				return nil
+			}
+			w := newReapWorld(t, a)
+			w.seedStaleTeardown(t)
+			realMain([]string{"pool", "list"}, w.env(), w.command(0))
+			log := w.logText()
+			if !a.HasQueue("us-east-1", calquefootprint.PoolQueueName("m")) {
+				t.Errorf("the queue is gone:\n%s", log)
+			}
+			it, ok := w.leaseItem(t)
+			switch {
+			case !ok:
+				t.Errorf("the lease was finished over a queue left:\n%s", log)
+			case !it.Incomplete || it.Lease != nil:
+				t.Errorf("the lease is not suspended: state %s incomplete %v lease %+v:\n%s", it.State, it.Incomplete, it.Lease, log)
+			}
+			for _, want := range []string{"with no probe", c.want} {
+				if !strings.Contains(log, want) {
+					t.Errorf("log lacks %q:\n%s", want, log)
+				}
+			}
+		})
 	}
 }
 

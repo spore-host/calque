@@ -435,10 +435,14 @@ func lastMileLifecycle(cfg aws.Config, mode lastmile.Mode, env lastMileEnv) (*li
 // scope's plan is every row of the footprint, IAM (roles, instance profiles,
 // queue grants) and the regional queues and calque-nfs-sg alike, so a
 // resume never finishes the lease over a row its plan left out. A teardown
-// that left calque-nfs-sg is finished here. One that left a queue is
-// reported and not resumed: SQS has no dry run, so a queue's delete cannot
-// be probed (footprint.ErrNoProbe), and lastmile claims nothing it cannot
-// tell it may finish; `calque teardown` finishes it.
+// that left calque-nfs-sg is finished here, and so is one that left a
+// queue: SQS has no dry run, so a queue's delete cannot be probed, but
+// calque vouches for it (footprint.ErrNoProbeVouched: DeleteQueueIfExists
+// confirms every "does not exist" against ListQueues, calque#281), and
+// lastmile accepts that when it resumes calque's own stale teardown
+// (libs#121). A queue whose delete IAM refuses then fails its step, and the
+// lease is suspended, not finished; `calque teardown` or the backstop
+// finishes it.
 //
 // FullVisibility is false. calque's idleness belongs to its backstop, the
 // spawn reaper's calque module (spawn#1654), and calque's footprint does not
@@ -591,8 +595,8 @@ func (lastMileDeleter) Delete(context.Context, footprint.Resource) error {
 
 // lastMileReapTypes are what the last mile deletes: the rows of calque's
 // teardown that ResumeInventory lists, IAM and the regional queues and
-// calque-nfs-sg (a queue's delete cannot be probed, so a plan that would
-// delete one is never claimed: libs#121). Instances, AMIs, snapshots and S3
+// calque-nfs-sg (a queue's delete cannot be probed, and is claimed only on
+// calque's vouch when resuming its own stale teardown: libs#121). Instances, AMIs, snapshots and S3
 // objects are never deleted by teardown at all.
 var lastMileReapTypes = map[string]bool{
 	calquefootprint.TypeRole:            true,

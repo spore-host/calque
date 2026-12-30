@@ -242,7 +242,7 @@ func TestCanDeleteRefusesWhatItCannotProbe(t *testing.T) {
 	byType[TypeSnapshot] = footprint.Resource{Type: TypeSnapshot, Name: "snap-0123", Region: "us-west-2"}
 	nd := NewDeleter(ClientsFromConfig(seed().Config()), DeleterOptions{Regions: []string{"us-east-1"}})
 	for typ, want := range map[string]error{
-		TypeQueue: footprint.ErrNoProbe, TypeInstance: errNotTeardown, TypeImage: errNotTeardown, TypeSnapshot: errNotTeardown,
+		TypeQueue: footprint.ErrNoProbeVouched, TypeInstance: errNotTeardown, TypeImage: errNotTeardown, TypeSnapshot: errNotTeardown,
 	} {
 		r, ok := byType[typ]
 		if !ok {
@@ -253,8 +253,10 @@ func TestCanDeleteRefusesWhatItCannotProbe(t *testing.T) {
 		}
 	}
 	obj := footprint.Resource{Type: TypeObject, ARN: "arn:aws:s3:::b/runs/r1/artifacts/warmd", Name: "runs/r1/artifacts/warmd"}
-	if err := nd.CanDelete(context.Background(), obj); !errors.Is(err, footprint.ErrNoProbe) {
-		t.Errorf("CanDelete(S3 object) = %v, want footprint.ErrNoProbe", err)
+	if err := nd.CanDelete(context.Background(), obj); !errors.Is(err, footprint.ErrNoProbe) || errors.Is(err, footprint.ErrNoProbeVouched) {
+		// S3's DeleteObject succeeds on a key that does not exist: nothing
+		// to vouch for (libs#121).
+		t.Errorf("CanDelete(S3 object) = %v, want footprint.ErrNoProbe, not vouched", err)
 	}
 	if err := d.CanDelete(context.Background(), obj); err == nil {
 		t.Error("NewAccountDeleter's CanDelete passed an S3 object")
