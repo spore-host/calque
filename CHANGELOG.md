@@ -25,6 +25,14 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ### Fixed
 
+- **A queue calque cannot reach is no longer counted as deleted** (#281).
+  SQS answers a queue its caller may not reach as one that does not exist.
+  `calque teardown`'s re-check, `calque pool delete` and fleet cleanup took
+  that answer at its word, so they could report the queue gone and finish
+  with it still there. A "does not exist" is now checked against
+  `ListQueues`: a queue still listed under that name fails the step and is
+  kept, and so does a listing that fails.
+
 - **`calque footprint` and `teardown` now see `ramp` sessions and spawn
   runs** (#278). They listed only `runs/`, `fleet/` and `ami-bake/` in a
   caller's bucket, so the objects `ramp` writes under `sessions/<run-id>/`
