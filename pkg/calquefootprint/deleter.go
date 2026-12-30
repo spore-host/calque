@@ -236,14 +236,14 @@ func (d *deleter) queueActivity(ctx context.Context, queueARN string) (string, e
 	}
 	u, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(name), QueueOwnerAWSAccountId: aws.String(account)})
 	if IsQueueNotFound(err) {
-		return "", nil
+		return "", ConfirmQueueGone(ctx, api, name)
 	}
 	if err != nil {
 		return "", err
 	}
 	q, err := readQueue(ctx, api, region, aws.ToString(u.QueueUrl))
 	if IsQueueNotFound(err) {
-		return "", nil
+		return "", ConfirmQueueGone(ctx, api, name)
 	}
 	if err != nil {
 		return "", err
@@ -331,14 +331,14 @@ func (q queueDeleter) recheck(ctx context.Context, r footprint.Resource) (Queue,
 	}
 	u, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(r.Name)})
 	if IsQueueNotFound(err) {
-		return Queue{}, notFound("queue " + r.Name)
+		return Queue{}, queueNotFound(ctx, api, r.Name)
 	}
 	if err != nil {
 		return Queue{}, err
 	}
 	live, err := readQueue(ctx, api, r.Region, aws.ToString(u.QueueUrl))
 	if IsQueueNotFound(err) {
-		return Queue{}, notFound("queue " + r.Name)
+		return Queue{}, queueNotFound(ctx, api, r.Name)
 	}
 	if err != nil {
 		return Queue{}, err
@@ -375,19 +375,76 @@ func (q queueDeleter) Delete(ctx context.Context, r footprint.Resource) error {
 
 // DeleteQueueIfExists deletes the SQS queue name, treating a queue that is
 // already gone as deleted. internal/pool's `calque pool delete` and fleet
-// cleanup use it too.
+// cleanup use it too. When api can list queues (a QueueLister, as the SDK's
+// client is), a "does not exist" is confirmed by ConfirmQueueGone first, so
+// a queue the caller may not reach is never counted as deleted (calque#281).
 func DeleteQueueIfExists(ctx context.Context, api QueueDeleter, name string) error {
+	gone := func() error {
+		if l, ok := api.(QueueLister); ok {
+			return ConfirmQueueGone(ctx, l, name)
+		}
+		return nil
+	}
 	out, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(name)})
 	if err != nil {
 		if IsQueueNotFound(err) {
-			return nil
+			return gone()
 		}
 		return fmt.Errorf("resolve queue %s for deletion: %w", name, err)
 	}
-	if _, err := api.DeleteQueue(ctx, &sqs.DeleteQueueInput{QueueUrl: out.QueueUrl}); err != nil && !IsQueueNotFound(err) {
+	if _, err := api.DeleteQueue(ctx, &sqs.DeleteQueueInput{QueueUrl: out.QueueUrl}); err != nil {
+		if IsQueueNotFound(err) {
+			return gone()
+		}
 		return fmt.Errorf("delete queue %s: %w", name, err)
 	}
 	return nil
+}
+
+// QueueLister is the SQS call ConfirmQueueGone makes.
+type QueueLister interface {
+	ListQueues(ctx context.Context, in *sqs.ListQueuesInput, opts ...func(*sqs.Options)) (*sqs.ListQueuesOutput, error)
+}
+
+// ConfirmQueueGone checks an SQS "does not exist" for the queue name against
+// ListQueues: SQS answers a queue its caller may not reach as one that does
+// not exist (errSQSNoProbe), so a queue still listed under that exact name
+// is not gone (calque#281). It returns nil when no listed queue has the
+// name, and an error when one does or the listing fails, so that a step that
+// cannot reach a queue fails rather than counting it deleted.
+func ConfirmQueueGone(ctx context.Context, api QueueLister, name string) error {
+	var token *string
+	for {
+		out, err := api.ListQueues(ctx, &sqs.ListQueuesInput{QueueNamePrefix: aws.String(name), NextToken: token, MaxResults: aws.Int32(1000)})
+		if err != nil {
+			return fmt.Errorf("queue %s: SQS answers it does not exist, and listing queues to confirm that failed: %w", name, err)
+		}
+		for _, u := range out.QueueUrls {
+			// A queue URL ends in /<account>/<name>, and a name has no "/".
+			if strings.HasSuffix(u, "/"+name) {
+				return fmt.Errorf("%w: queue %s: SQS answers it does not exist, but it is still listed (%s): "+
+					"the caller may not reach it, so it is not counted as gone", ErrQueueUnreachable, name, u)
+			}
+		}
+		if aws.ToString(out.NextToken) == "" {
+			return nil
+		}
+		token = out.NextToken
+	}
+}
+
+// ErrQueueUnreachable is wrapped by ConfirmQueueGone's error for a queue SQS
+// answers does not exist while ListQueues still lists it.
+var ErrQueueUnreachable = errors.New("calquefootprint: queue listed but not reachable")
+
+// queueNotFound is the re-check's answer to an SQS "does not exist" for the
+// queue name: footprint.ErrNotFound once ConfirmQueueGone agrees, and
+// ConfirmQueueGone's error otherwise.
+func queueNotFound(ctx context.Context, api QueueLister, name string) error {
+	if err := ConfirmQueueGone(ctx, api, name); err != nil {
+		return err
+	}
+	return notFound("queue " + name)
 }
 
 // --- queue grant (inline policy on a worker role) ---
