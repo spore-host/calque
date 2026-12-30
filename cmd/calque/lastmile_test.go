@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -458,6 +459,9 @@ func TestLastMileOptionsWiring(t *testing.T) {
 			if got.Tool != tags.ToolCalque || got.Account != fpAcct {
 				t.Errorf("tool %q account %q", got.Tool, got.Account)
 			}
+			if !got.AccountWideLease {
+				t.Error("AccountWideLease unset: calque's one lease, the global scope's, covers its regional rows too (libs#119)")
+			}
 			if strings.Join(got.Regions, ",") != defaultLeaseRegion {
 				t.Errorf("regions %v, want [%s]: calque keeps one item, scope global, there", got.Regions, defaultLeaseRegion)
 			}
@@ -587,10 +591,15 @@ func TestLastMilePlannerStopsAtItsShare(t *testing.T) {
 	if len(rep.Resources) != 3 {
 		t.Errorf("%d rows, want 3: %+v", len(rep.Resources), rep.Resources)
 	}
-	// The pool queue is regional: the last mile would finish the lease
-	// without it, so the footprint says so, and lastmile claims nothing.
-	if w := strings.Join(rep.Warnings, "\n"); !strings.Contains(w, "1 regional row(s)") || !strings.Contains(w, calquefootprint.PoolQueueName("m")) {
-		t.Errorf("warnings %v, want the regional queue named", rep.Warnings)
+	// The pool queue is regional, and the global scope plans it too
+	// (AccountWideLease, libs#119): no warning holds the footprint back.
+	if len(rep.Warnings) != 0 {
+		t.Errorf("warnings %v, want none", rep.Warnings)
+	}
+	if !slices.ContainsFunc(rep.Resources, func(r footprint.Resource) bool {
+		return r.Type == calquefootprint.TypeQueue && r.Name == calquefootprint.PoolQueueName("m") && r.Region == "us-east-1"
+	}) {
+		t.Errorf("the pool queue is not in the footprint: %+v", rep.Resources)
 	}
 }
 

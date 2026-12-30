@@ -11,6 +11,15 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ### Changed
 
+- **The last mile also finishes a teardown that left `calque-nfs-sg`**
+  (libs#119). calque's lease is account-wide, and the last mile now plans
+  everything a stale teardown left, in every region, under it: IAM and the
+  regional queues and `calque-nfs-sg` alike. Before, it planned only the
+  IAM and so left any teardown with a regional row to `calque teardown`. A
+  teardown that left a queue is still reported and not claimed: SQS has no
+  dry run, so whether your credentials may delete the queue cannot be
+  checked without deleting it (libs#121). Built on libs v0.66.0.
+
 - **What the instance writes to S3 is tagged too** (#234). The bootstrap
   log, `ramp`'s prep log, done marker, test logs and occupancy files, and
   `ami bake`'s log and done marker now carry the tags calque's Go writes

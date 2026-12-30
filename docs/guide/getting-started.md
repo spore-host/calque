@@ -164,16 +164,20 @@ Two different things need permissions, and they're easy to conflate:
    reads above (all but `ec2:DescribeImages`, `ec2:DescribeSnapshots` and
    S3) to list what that teardown would still delete. Without them it
    skips quietly: grant those two DynamoDB reads to enable it. With
-   `SPORE_LASTMILE=reap` it finishes a stale teardown that left only IAM
-   roles, instance profiles and queue grants of calque's
+   `SPORE_LASTMILE=reap` it finishes a stale teardown that left calque's
+   IAM roles, instance profiles and queue grants, or `calque-nfs-sg`, but
+   not one that left a queue
    ([CLI reference](cli-reference.md#after-a-command-the-last-mile)). That
-   needs no new action: the IAM deletes `calque teardown --mode reap`
-   makes (`iam:RemoveRoleFromInstanceProfile`, `iam:DeleteInstanceProfile`,
-   `iam:DeleteRolePolicy`, `iam:DetachRolePolicy`, `iam:DeleteRole`),
-   each first probed on a name that cannot exist and starts with the real
-   one (`calque-real-run-…-probe-<hex>`): a grant on `role/calque-*` and
+   needs no new action: the deletes `calque teardown --mode reap` makes.
+   The IAM ones (`iam:RemoveRoleFromInstanceProfile`,
+   `iam:DeleteInstanceProfile`, `iam:DeleteRolePolicy`,
+   `iam:DetachRolePolicy`, `iam:DeleteRole`) are each first probed on a
+   name that cannot exist and starts with the real one
+   (`calque-real-run-…-probe-<hex>`): a grant on `role/calque-*` and
    `instance-profile/calque-*` covers the probes, one on exact names does
-   not, and then the last mile claims nothing. The lease needs
+   not, and then the last mile claims nothing. The group's
+   (`ec2:RevokeSecurityGroupIngress`, `ec2:RevokeSecurityGroupEgress`,
+   `ec2:DeleteSecurityGroup`) are probed with `DryRun`. The lease needs
    `dynamodb:ConditionCheckItem`, `dynamodb:UpdateItem` and
    `dynamodb:DeleteItem` on the table. It never needs `dynamodb:PutItem`,
    `dynamodb:CreateTable` or `dynamodb:DeleteTable`, and never calls S3.
