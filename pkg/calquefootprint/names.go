@@ -3,6 +3,7 @@ package calquefootprint
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
 	"strings"
 	"time"
 
@@ -115,8 +116,19 @@ func Patterns() []footprint.NamePattern {
 		footprint.MustPattern(TypeImage, `ami-[0-9a-f]+`),
 		footprint.MustPattern(TypeSnapshot, `snap-[0-9a-f]+`),
 		footprint.MustPattern(TypeInstance, `i-[0-9a-f]+`),
-		footprint.MustPattern(TypeObject, `(?:runs|fleet|ami-bake)/.+`),
+		footprint.MustPattern(TypeObject, objectPattern()),
 	}
+}
+
+// objectPattern is the name pattern of calque's S3 objects: a key under one
+// of S3Prefixes. Built from S3Prefixes, so that the footprint never lists an
+// object its teardown then refuses as not named like calque's (calque#278).
+func objectPattern() string {
+	alts := make([]string, len(S3Prefixes))
+	for i, p := range S3Prefixes {
+		alts[i] = regexp.QuoteMeta(strings.TrimSuffix(p, "/"))
+	}
+	return `(?:` + strings.Join(alts, "|") + `)/.+`
 }
 
 // matchesName reports whether a resource of type typ called name matches one
