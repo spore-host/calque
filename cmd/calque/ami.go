@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -169,7 +170,7 @@ func amiBake(o amiBakeOpts) (err error) {
 		return fmt.Errorf("set up IAM instance profile: %w", err)
 	}
 
-	bootCmd := amiBakeBootstrapCommand(o.image, o.bucket, doneKey, logKey)
+	bootCmd := amiBakeBootstrapCommand(o.image, o.bucket, o.runID, doneKey, logKey)
 	launchCfg := plan.SpawnLauncher{
 		// "stop", NOT "terminate" (spawn's Build() default when OnComplete
 		// is "" — would race CreateAMI, self-terminating the instance the
@@ -263,15 +264,23 @@ func bakedAMITags(image, runID string, now time.Time) map[string]string {
 // instance runs: pull the target image, then write a done-marker to S3 so
 // amiBake's poll loop knows the pull finished (mirrors bootstrap.go's own
 // S3-log-capture-on-exit pattern for post-mortem visibility on failure).
-func amiBakeBootstrapCommand(image, bucket, doneKey, logKey string) string {
-	return fmt.Sprintf(`#!/bin/bash
-exec > /tmp/calque-ami-bake.log 2>&1
-trap 'aws s3 cp /tmp/calque-ami-bake.log s3://%s/%s || true' EXIT
-set -euxo pipefail
-command -v docker >/dev/null || (sudo apt-get update && sudo apt-get install -y docker.io)
-sudo docker pull %s
-echo done | aws s3 cp - s3://%s/%s
-`, bucket, logKey, image, bucket, doneKey)
+//
+// calque#234: the log and the marker are written with calque_put
+// (calexec.S3PutFuncDef), tagged with runID as calque's Go writes are; `aws
+// s3 cp` cannot tag. The log upload stays best-effort (`|| true`); a failed
+// marker write still fails the script (`set -e`), so the bake times out
+// rather than snapshot an instance whose pull is not known to be done.
+func amiBakeBootstrapCommand(image, bucket, runID, doneKey, logKey string) string {
+	return strings.Join([]string{
+		"#!/bin/bash",
+		"exec > /tmp/calque-ami-bake.log 2>&1",
+		calexec.S3PutFuncDef(bucket, runID),
+		"trap " + calexec.ShellQuote(calexec.S3PutCall("/tmp/calque-ami-bake.log", logKey)+" || true") + " EXIT",
+		"set -euxo pipefail",
+		"command -v docker >/dev/null || (sudo apt-get update && sudo apt-get install -y docker.io)",
+		"sudo docker pull " + image,
+		"echo done | " + calexec.S3PutCall("-", doneKey),
+	}, "\n") + "\n"
 }
 
 // waitForS3Key polls for key's existence in bucket, mirroring

@@ -263,6 +263,7 @@ func runSpawnShard(ctx context.Context, app ir.App, s3c *s3.Client, ec2c *ec2.Cl
 	boot := calexec.BootstrapConfig{
 		Bucket: o.bucket, ArtifactPrefix: shardLayout.ArtifactPfx, ManifestKey: shardLayout.ManifestKey,
 		WorkerDir: hostWorkerDir, Region: o.region, LogKey: shardLayout.LogKey, HostMode: true,
+		RunID: shardLayout.RunID,
 	}
 	// calque#148: see realrun.go's identical fix — without this, the
 	// spawned instance has no credentials for its own bootstrap's aws s3

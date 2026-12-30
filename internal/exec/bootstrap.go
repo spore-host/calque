@@ -24,6 +24,10 @@ type BootstrapConfig struct {
 	Region         string
 	LogKey         string // s3 key to upload the bootstrap log to on exit (observability)
 	ModelEnv       string // HF repo id passed to the container as CALQUE_MODEL (docker mode)
+	// RunID is the run the instance's own S3 writes (the bootstrap log) are
+	// tagged with, as calque:run-id (calquetags.ObjectTagging, calque#234):
+	// the same tags calque's Go writes for the run carry.
+	RunID string
 	// HostMode runs warmd directly on the instance host (no docker) — used by the
 	// acquire-only smoke test to isolate acquisition + instance-role S3 + collect +
 	// terminate from the docker/GPU/model layer. Real inference uses docker mode.
@@ -169,8 +173,11 @@ func (b BootstrapConfig) Command() string {
 		"exec > /tmp/calque-bootstrap.log 2>&1",
 	}
 	if b.LogKey != "" {
+		// calque#234: written with calque_put, tagged as calque's Go writes
+		// are; `aws s3 cp` cannot tag. Still best-effort (`|| true`).
 		lines = append(lines,
-			fmt.Sprintf("trap 'aws s3 cp /tmp/calque-bootstrap.log s3://%s/%s || true' EXIT", b.Bucket, b.LogKey),
+			S3PutFuncDef(b.Bucket, b.RunID),
+			"trap "+ShellQuote(S3PutCall("/tmp/calque-bootstrap.log", b.LogKey)+" || true")+" EXIT",
 		)
 	}
 	lines = append(lines,

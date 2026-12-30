@@ -1,8 +1,11 @@
 package main
 
 import (
+	"os/exec"
 	"strings"
 	"testing"
+
+	calexec "github.com/spore-host/calque/internal/exec"
 )
 
 // TestParseAMIBakeArgs_Defaults verifies calque#144's `ami bake` flags parse
@@ -104,12 +107,48 @@ func TestParseAMIBakeArgs_Overrides(t *testing.T) {
 // between --image and the script the bake instance runs — a copy-paste slip
 // here would silently bake the wrong image.
 func TestAMIBakeBootstrapCommand_PullsRequestedImage(t *testing.T) {
-	cmd := amiBakeBootstrapCommand("myrepo/custom:v1", "my-bucket", "ami-bake/r/done", "ami-bake/r/bootstrap.log")
+	cmd := amiBakeBootstrapCommand("myrepo/custom:v1", "my-bucket", "r", "ami-bake/r/done", "ami-bake/r/bootstrap.log")
 	if !strings.Contains(cmd, "docker pull myrepo/custom:v1") {
 		t.Errorf("bootstrap command missing expected docker pull line:\n%s", cmd)
 	}
-	if !strings.Contains(cmd, "s3://my-bucket/ami-bake/r/done") {
+	if !strings.Contains(cmd, "--bucket my-bucket") || !strings.Contains(cmd, "echo done | calque_put - ami-bake/r/done") {
 		t.Errorf("bootstrap command missing expected done-marker S3 key:\n%s", cmd)
+	}
+}
+
+// TestAMIBakeBootstrapCommand_TagsItsWrites (calque#234): the bake log and
+// the done marker are written with calque_put, defined once with the bake
+// run's tags (calquetags.ObjectTagging: spore-host:managed-by=calque,
+// calque:run-id), and nothing is left to an untagged `aws s3 cp`. The log
+// upload stays best-effort; the marker is written only after the pull.
+func TestAMIBakeBootstrapCommand_TagsItsWrites(t *testing.T) {
+	cmd := amiBakeBootstrapCommand("myrepo/custom:v1", "my-bucket", "r", "ami-bake/r/done", "ami-bake/r/bootstrap.log")
+	def := calexec.S3PutFuncDef("my-bucket", "r")
+	if n := strings.Count(cmd, def); n != 1 {
+		t.Errorf("calque_put for my-bucket/r is defined %d times, want 1:\n%s", n, cmd)
+	}
+	for _, w := range []string{
+		"trap 'calque_put /tmp/calque-ami-bake.log ami-bake/r/bootstrap.log || true' EXIT",
+		"echo done | calque_put - ami-bake/r/done",
+	} {
+		if !strings.Contains(cmd, w) {
+			t.Errorf("bake script lacks %q:\n%s", w, cmd)
+		}
+	}
+	if strings.Contains(cmd, "aws s3 ") {
+		t.Errorf("bake script still writes with `aws s3`, which cannot tag:\n%s", cmd)
+	}
+	if strings.Index(cmd, def) > strings.Index(cmd, "trap ") ||
+		strings.Index(cmd, "docker pull") > strings.Index(cmd, "calque_put - ami-bake/r/done") {
+		t.Errorf("calque_put must be defined before the trap, and the marker written after the pull:\n%s", cmd)
+	}
+	for _, sh := range []string{"bash", "dash"} {
+		if _, err := exec.LookPath(sh); err != nil {
+			continue
+		}
+		if out, err := exec.Command(sh, "-n", "-c", cmd).CombinedOutput(); err != nil { // #nosec G204 -- syntax check of a generated script
+			t.Errorf("%s -n: %v\n%s\n%s", sh, err, out, cmd)
+		}
 	}
 }
 

@@ -644,7 +644,7 @@ func runShard(ctx context.Context, s3c *s3.Client, ec2c *ec2.Client, spawnClient
 	boot := calexec.BootstrapConfig{
 		BaseImage: "vllm/vllm-openai:latest", Bucket: o.bucket, ArtifactPrefix: shardLayout.ArtifactPfx,
 		ManifestKey: shardLayout.ManifestKey, WorkerDir: hostWorkerDir, Region: o.region,
-		LogKey: shardLayout.LogKey, HostMode: hostMode, ModelEnv: o.model,
+		LogKey: shardLayout.LogKey, RunID: shardLayout.RunID, HostMode: hostMode, ModelEnv: o.model,
 		CloudBucketMountLines: cloudBucketMountLines,
 		NFSMountLines:         nfsMountLines, // calque#91 Workstream B: nil unless the script has a real network_file_systems= mount
 	}
