@@ -38,8 +38,12 @@ import (
 //     S3's DeleteObject succeeds on a key that does not exist, and adds a
 //     delete marker in a versioned bucket). CanDelete says it cannot tell
 //     (footprint.ErrNoProbe), so a plan that would delete one is never
-//     claimed by a caller that probes. calque's last mile never plans one:
-//     queues are regional, and it finishes the global scope's rows only.
+//     claimed by a caller that probes. For a queue it also vouches
+//     (footprint.ErrNoProbeVouched): DeleteQueueIfExists confirms every
+//     "does not exist" against ListQueues (calque#281), so a refused delete
+//     fails instead of reading gone. calque's last mile, resuming its own
+//     stale teardown, accepts that (libs#121) and finishes a teardown that
+//     left a queue; no other caller does.
 //   - Instances, AMIs and snapshots: teardown never deletes them, and
 //     CanDelete says so.
 //
@@ -248,12 +252,25 @@ func (g grantDeleter) CanDelete(ctx context.Context, r footprint.Resource) error
 	})
 }
 
-// errSQSNoProbe is why a queue's delete cannot be probed.
+// errSQSNoProbe is why a queue's delete cannot be probed, and the vouch for
+// it (footprint.ErrNoProbeVouched, libs#121): Delete never counts a queue it
+// cannot reach as deleted, because DeleteQueueIfExists confirms every SQS
+// "does not exist" against ListQueues (calque#281), so a delete IAM refuses
+// fails its step.
 var errSQSNoProbe = fmt.Errorf("%w: SQS has no dry run and no conditional delete, and answers a queue its caller may not reach as one "+
-	"that does not exist, so no call shows sqs:DeleteQueue is allowed without deleting", footprint.ErrNoProbe)
+	"that does not exist, so no call shows sqs:DeleteQueue is allowed without deleting; calque confirms each \"does not exist\" "+
+	"against ListQueues (calque#281), so a refused delete fails", footprint.ErrNoProbeVouched)
 
-// CanDelete says it cannot tell: no SQS call shows that DeleteQueue is
-// allowed without deleting (see errSQSNoProbe).
+// Every SQS client the queue Deleter is given lists queues, so
+// DeleteQueueIfExists always confirms a "does not exist": what the vouch in
+// errSQSNoProbe rests on.
+var _ QueueLister = SQSAPI(nil)
+
+// CanDelete says it cannot tell, and vouches for the delete: no SQS call
+// shows that DeleteQueue is allowed without deleting, but Delete never reads
+// a refusal as gone (see errSQSNoProbe). Only a resume of calque's own stale
+// teardown accepts that (lastmile, libs#121); every other caller refuses it
+// as footprint.ErrNoProbe.
 func (queueDeleter) CanDelete(context.Context, footprint.Resource) error { return errSQSNoProbe }
 
 // errS3NoProbe is why an object's delete cannot be probed.
