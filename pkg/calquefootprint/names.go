@@ -55,9 +55,12 @@ const (
 )
 
 // S3Prefixes are the key prefixes calque writes under in a caller's bucket:
-// real runs (runs/<run-id>/), fleet runs (fleet/<run-id>/) and AMI bakes
-// (ami-bake/<run-id>/). The footprint looks at nothing else in a bucket.
-var S3Prefixes = []string{"runs/", "fleet/", "ami-bake/"}
+// real runs (runs/<run-id>/), fleet runs (fleet/<run-id>/), AMI bakes
+// (ami-bake/<run-id>/), ramp sessions (sessions/<run-id>/) and spawn runs
+// (spawn/<run-id>/; calque#278). The footprint looks at nothing else in a
+// bucket. TestS3PrefixesCoverEveryWriter keeps this list and the writers in
+// step.
+var S3Prefixes = []string{"runs/", "fleet/", "ami-bake/", "sessions/", "spawn/"}
 
 // Resource types, as Resource.Type. IAM, SQS and EC2 security groups and
 // instances use their CloudFormation type names. An inline role policy uses
