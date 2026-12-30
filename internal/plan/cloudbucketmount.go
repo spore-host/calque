@@ -1,11 +1,11 @@
 package plan
 
 import (
-	"fmt"
 	"sort"
 
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/shq"
 )
 
 // CloudBucketMount plumbing (calque#91 Workstream A).
@@ -90,6 +90,9 @@ func ResolveCloudBucketMounts(app ir.App, rep *leak.Report) []CloudBucketMountRe
 // targets); there is no apt package name for it (it's not in Debian/Ubuntu's
 // own repos), so the fallback branch downloads AWS's published .deb directly
 // instead of `apt-get install`.
+//
+// The mount path, bucket name and key prefix come from the user's own
+// script, so each is one shell word (shq.Quote, calque#279).
 func MountCommands(mounts []CloudBucketMountResolved) []string {
 	var lines []string
 	for _, m := range mounts {
@@ -98,7 +101,7 @@ func MountCommands(mounts []CloudBucketMountResolved) []string {
 			// .deb the first time this runs (idempotent: skipped once mount-s3
 			// is already on PATH).
 			`command -v mount-s3 >/dev/null || (curl -LsSf -o /tmp/mount-s3.deb https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.deb && sudo apt-get install -y /tmp/mount-s3.deb)`,
-			fmt.Sprintf("mkdir -p %s", m.MountPath),
+			"mkdir -p "+shq.Quote(m.MountPath),
 			mountCommand(m),
 		)
 	}
@@ -108,9 +111,9 @@ func MountCommands(mounts []CloudBucketMountResolved) []string {
 // mountCommand renders one `mount-s3 <bucket> <mountpoint> [--prefix
 // <key_prefix>] [--read-only]` invocation — mountpoint-s3's real CLI flags.
 func mountCommand(m CloudBucketMountResolved) string {
-	cmd := fmt.Sprintf("mount-s3 %s %s", m.BucketName, m.MountPath)
+	cmd := "mount-s3 " + shq.Quote(m.BucketName) + " " + shq.Quote(m.MountPath)
 	if m.KeyPrefix != "" {
-		cmd += fmt.Sprintf(" --prefix %s", m.KeyPrefix)
+		cmd += " --prefix " + shq.Quote(m.KeyPrefix)
 	}
 	if m.ReadOnly {
 		cmd += " --read-only"

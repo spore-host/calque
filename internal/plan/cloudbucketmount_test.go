@@ -1,11 +1,14 @@
 package plan
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 func TestResolveCloudBucketMountsDeduped(t *testing.T) {
@@ -109,5 +112,27 @@ func TestMountCommandsOrder(t *testing.T) {
 	}
 	if installIdx >= mkdirIdx || mkdirIdx >= mountIdx {
 		t.Errorf("expected order install < mkdir < mount, got indices %d, %d, %d in:\n%s", installIdx, mkdirIdx, mountIdx, joined)
+	}
+}
+
+// TestMountCommands_ValuesAreOneWord (calque#279): a CloudBucketMount's
+// bucket, mount path and key prefix come from the user's own script. Each
+// reaches mkdir and mount-s3 as exactly the one argument it was, under bash
+// and dash, and nothing in it runs.
+func TestMountCommands_ValuesAreOneWord(t *testing.T) {
+	shells := shqtest.Shells(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "mount-s3", "mkdir", "curl", "sudo")
+			m := CloudBucketMountResolved{MountPath: "/data/" + v, BucketName: v, KeyPrefix: v + "/", ReadOnly: true}
+			script := strings.Join(MountCommands([]CloudBucketMountResolved{m}), "\n")
+			for _, sh := range shells {
+				shqtest.Syntax(t, sh, script)
+				shqtest.Expect(t, fmt.Sprintf("%s %q", sh, v), sb.Run(sh, script), script,
+					[]string{"mkdir", "-p", m.MountPath},
+					[]string{"mount-s3", v, m.MountPath, "--prefix", m.KeyPrefix, "--read-only"})
+			}
+		})
 	}
 }

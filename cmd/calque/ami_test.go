@@ -2,10 +2,12 @@ package main
 
 import (
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 
 	calexec "github.com/spore-host/calque/internal/exec"
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 // TestParseAMIBakeArgs_Defaults verifies calque#144's `ami bake` flags parse
@@ -186,5 +188,29 @@ func TestParseAMIDeleteArgs_RequiresAMIIDAndConfirm(t *testing.T) {
 	}
 	if !confirm2 {
 		t.Errorf("expected confirm=true when flag passed")
+	}
+}
+
+// TestAMIBakeBootstrapCommand_ImageIsOneWord (calque#279): --image reaches
+// docker pull as exactly the one argument it was, and nothing in it runs.
+// Run under bash (the script sets pipefail), with stub commands.
+func TestAMIBakeBootstrapCommand_ImageIsOneWord(t *testing.T) {
+	bash, shells := shqtest.Bash(t), shqtest.Shells(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "docker", "sudo", "aws")
+			cmd := amiBakeBootstrapCommand(v, "my-bucket", "r", "ami-bake/r/done", "ami-bake/r/bootstrap.log")
+			for _, sh := range shells {
+				shqtest.Syntax(t, sh, cmd)
+			}
+			r := sb.Run(bash, cmd)
+			if r.Exit != 0 || len(r.Pwned) > 0 || len(r.Find("sudo")) != 1 || !r.Has("sudo", "docker", "pull", v) {
+				t.Errorf("%q: exit %d, ran a command from a value: %q; calls %v\nstderr:\n%s\n%s", v, r.Exit, r.Pwned, r.Calls, r.Stderr, cmd)
+			}
+			if n := len(r.Find("aws", "s3api", "put-object")); n != 2 {
+				t.Errorf("%q: %d put-objects, want the done marker and the log", v, n)
+			}
+		})
 	}
 }

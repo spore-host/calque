@@ -20,6 +20,7 @@ import (
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
 	"github.com/spore-host/calque/internal/lifecyclemark"
+	"github.com/spore-host/calque/internal/shq"
 	"github.com/spore-host/calque/pkg/calquefootprint"
 )
 
@@ -201,6 +202,9 @@ func ResolveMountTargetsForAZs(ctx context.Context, efsClient *efs.Client, files
 // default if that call ever errors (it doesn't for the "general" profile
 // today, but this avoids a mount line silently going missing if it ever
 // did).
+//
+// The mount options, the DNS name and the mount path (from the user's own
+// script) are each one shell word (shq.Quote, calque#279).
 func NFSMountCommands(mounts []NFSMountResolved, dnsByName map[string]string) []string {
 	opts, err := spawnstorage.GetEFSProfile(spawnstorage.EFSProfileGeneral)
 	mountOpts := "nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,_netdev"
@@ -215,8 +219,8 @@ func NFSMountCommands(mounts []NFSMountResolved, dnsByName map[string]string) []
 		}
 		lines = append(lines,
 			`command -v mount.nfs4 >/dev/null || (sudo apt-get update && sudo apt-get install -y nfs-common)`,
-			fmt.Sprintf("mkdir -p %s", m.MountPath),
-			fmt.Sprintf("mount -t nfs4 -o %s %s:/ %s", mountOpts, dns, m.MountPath),
+			"mkdir -p "+shq.Quote(m.MountPath),
+			"mount -t nfs4 -o "+shq.Quote(mountOpts)+" "+shq.Quote(dns+":/")+" "+shq.Quote(m.MountPath),
 		)
 	}
 	return lines

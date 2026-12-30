@@ -270,6 +270,8 @@ func bakedAMITags(image, runID string, now time.Time) map[string]string {
 // s3 cp` cannot tag. The log upload stays best-effort (`|| true`); a failed
 // marker write still fails the script (`set -e`), so the bake times out
 // rather than snapshot an instance whose pull is not known to be done.
+//
+// image is one shell word (calexec.ShellQuote, calque#279).
 func amiBakeBootstrapCommand(image, bucket, runID, doneKey, logKey string) string {
 	return strings.Join([]string{
 		"#!/bin/bash",
@@ -278,7 +280,7 @@ func amiBakeBootstrapCommand(image, bucket, runID, doneKey, logKey string) strin
 		"trap " + calexec.ShellQuote(calexec.S3PutCall("/tmp/calque-ami-bake.log", logKey)+" || true") + " EXIT",
 		"set -euxo pipefail",
 		"command -v docker >/dev/null || (sudo apt-get update && sudo apt-get install -y docker.io)",
-		"sudo docker pull " + image,
+		"sudo docker pull " + calexec.ShellQuote(image),
 		"echo done | " + calexec.S3PutCall("-", doneKey),
 	}, "\n") + "\n"
 }
