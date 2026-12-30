@@ -17,6 +17,9 @@ type SessionPrep struct {
 	Region    string
 	LogKey    string // one-time prep log (streamed periodically + on exit)
 	DoneKey   string // success marker, written ONLY after the pull completes (see below)
+	// RunID tags the prep log and the done marker with calque:run-id
+	// (calquetags.ObjectTagging, calque#234), as calque's Go writes are.
+	RunID string
 }
 
 // PrepCommand is the JobArrayCommand for the held instance: sync warmd+scripts,
@@ -34,6 +37,9 @@ type SessionPrep struct {
 //     waiter keys success off that marker, decoupling "done" from "script exited".
 //
 // The EXIT trap still flushes the final log (success or failure) for the tail.
+//
+// calque#234: the log and the marker are written with calque_put
+// (S3PutFuncDef), tagged as calque's Go writes are; `aws s3 cp` cannot tag.
 func (p SessionPrep) PrepCommand(artifactPrefix string) string {
 	wd := p.WorkerDir
 	if wd == "" {
@@ -44,14 +50,17 @@ func (p SessionPrep) PrepCommand(artifactPrefix string) string {
 		"#!/bin/bash",
 		"exec > /tmp/calque-prep.log 2>&1",
 	}
+	if p.LogKey != "" || p.DoneKey != "" {
+		lines = append(lines, S3PutFuncDef(p.Bucket, p.RunID))
+	}
 	if p.LogKey != "" {
-		up := fmt.Sprintf("aws s3 cp /tmp/calque-prep.log s3://%s/%s || true", p.Bucket, p.LogKey)
+		up := S3PutCall("/tmp/calque-prep.log", p.LogKey) + " || true"
 		// Heartbeat: stream the growing log to S3 every 20s so a slow pull is visible
 		// while it's still running — not only on exit. Best-effort.
 		lines = append(lines, fmt.Sprintf("( while true; do sleep 20; %s; done ) & HEARTBEAT=$!", up))
 		// One EXIT trap: stop the heartbeat and flush the final log (captures the
 		// failure tail too). A single trap per signal — bash keeps only the last.
-		lines = append(lines, fmt.Sprintf("trap 'kill $HEARTBEAT 2>/dev/null || true; %s' EXIT", up))
+		lines = append(lines, "trap "+ShellQuote("kill $HEARTBEAT 2>/dev/null || true; "+up)+" EXIT")
 	}
 	lines = append(lines,
 		"set -euxo pipefail",
@@ -67,8 +76,9 @@ func (p SessionPrep) PrepCommand(artifactPrefix string) string {
 		// Success marker: written only if we got here (pull succeeded). Under
 		// `set -e`, any earlier failure exits before this line, so the marker's
 		// mere existence is a reliable success signal — independent of when/whether
-		// the log upload lands.
-		lines = append(lines, fmt.Sprintf("echo CALQUE_PREP_DONE | aws s3 cp - s3://%s/%s", p.Bucket, p.DoneKey))
+		// the log upload lands. calque_put reads "-" into a temp file, since
+		// put-object takes only a file.
+		lines = append(lines, "echo CALQUE_PREP_DONE | "+S3PutCall("-", p.DoneKey))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -84,7 +94,11 @@ func (p SessionPrep) PrepCommand(artifactPrefix string) string {
 // cannot do its own inference-window re-average. The control plane does it instead,
 // pairing this stream with the inference spans warmd reports in its summary. Empty
 // key => no upload (the whole-run mean stays the only number, labeled as such).
-func TestRunCommand(baseImage, workerDir, region, bucket, manifestKey, modelEnv, logKey, occKey, occSamplesKey string) string {
+//
+// calque#234: the test log and the occupancy files are written with
+// calque_put (S3PutFuncDef), tagged with runID as calque's Go writes are;
+// `aws s3 cp` cannot tag.
+func TestRunCommand(baseImage, workerDir, region, bucket, runID, manifestKey, modelEnv, logKey, occKey, occSamplesKey string) string {
 	wd := workerDir
 	if wd == "" {
 		wd = "/tmp/calque"
@@ -104,7 +118,8 @@ func TestRunCommand(baseImage, workerDir, region, bucket, manifestKey, modelEnv,
 	lines := []string{
 		"#!/bin/bash",
 		"exec > /tmp/calque-test.log 2>&1",
-		fmt.Sprintf("trap 'aws s3 cp /tmp/calque-test.log s3://%s/%s || true' EXIT", bucket, logKey),
+		S3PutFuncDef(bucket, runID),
+		"trap " + ShellQuote(S3PutCall("/tmp/calque-test.log", logKey)+" || true") + " EXIT",
 		"set -uxo pipefail", // not -e: we manage the sampler lifecycle around the run
 	}
 	if occKey != "" {
@@ -119,13 +134,12 @@ func TestRunCommand(baseImage, workerDir, region, bucket, manifestKey, modelEnv,
 		lines = append(lines,
 			"kill -TERM $OCC 2>/dev/null || true",
 			"wait $OCC 2>/dev/null || true",
-			fmt.Sprintf("aws s3 cp /tmp/calque-occ.json s3://%s/%s || true", bucket, occKey),
+			S3PutCall("/tmp/calque-occ.json", occKey)+" || true",
 		)
 		if occSamplesKey != "" {
 			// Raw per-tick samples: the control plane re-averages these over warmd's
 			// inference spans to get load-free occupancy (#71).
-			lines = append(lines,
-				fmt.Sprintf("aws s3 cp /tmp/calque-occ.jsonl s3://%s/%s || true", bucket, occSamplesKey))
+			lines = append(lines, S3PutCall("/tmp/calque-occ.jsonl", occSamplesKey)+" || true")
 		}
 		lines = append(lines, "exit $RC")
 	} else {

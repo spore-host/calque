@@ -16,8 +16,8 @@ func TestSessionPrepCompletionSignalling(t *testing.T) {
 	}
 	cmd := p.PrepCommand("sessions/s/artifacts")
 
-	// Done marker uploaded to the DoneKey.
-	if !strings.Contains(cmd, "s3://b/sessions/s/prep.done") {
+	// Done marker uploaded to the DoneKey, tagged (calque#234).
+	if !strings.Contains(cmd, "echo CALQUE_PREP_DONE | calque_put - sessions/s/prep.done") {
 		t.Errorf("prep does not write the done marker:\n%s", cmd)
 	}
 	// Heartbeat streams the log while running.
@@ -54,10 +54,10 @@ func TestSessionPrepNoDoneKeyOmitsMarker(t *testing.T) {
 // the container, so warmd cannot see these samples — the control plane does the
 // inference-window re-average, and it needs this file to do it.
 func TestTestRunCommandUploadsRawSamples(t *testing.T) {
-	cmd := TestRunCommand("img", "/tmp/calque", "us-east-1", "buk", "runs/x/manifest.json",
+	cmd := TestRunCommand("img", "/tmp/calque", "us-east-1", "buk", "x", "runs/x/manifest.json",
 		"Qwen/Qwen2.5-1.5B-Instruct", "runs/x/test.log", "runs/x/occ.json", "runs/x/occ.jsonl")
 
-	if !strings.Contains(cmd, "s3://buk/runs/x/occ.jsonl") {
+	if !strings.Contains(cmd, "calque_put /tmp/calque-occ.jsonl runs/x/occ.jsonl") {
 		t.Errorf("command does not upload the raw sample stream:\n%s", cmd)
 	}
 	if !strings.Contains(cmd, "/tmp/calque-occ.jsonl") {
@@ -65,7 +65,7 @@ func TestTestRunCommandUploadsRawSamples(t *testing.T) {
 	}
 	// The upload must happen AFTER the sampler is stopped, or the file is truncated.
 	stop := strings.Index(cmd, "kill -TERM $OCC")
-	up := strings.Index(cmd, "occ.jsonl s3://")
+	up := strings.Index(cmd, "calque_put /tmp/calque-occ.jsonl ")
 	if stop < 0 || up < 0 || up < stop {
 		t.Errorf("raw samples must upload after the sampler is SIGTERM'd:\n%s", cmd)
 	}
@@ -78,8 +78,8 @@ func TestTestRunCommandUploadsRawSamples(t *testing.T) {
 // TestTestRunCommandNoSamplesKeyOmitsUpload proves the upload is opt-in: an empty key
 // yields no raw-sample copy (back-compat with callers that only want the summary).
 func TestTestRunCommandNoSamplesKeyOmitsUpload(t *testing.T) {
-	cmd := TestRunCommand("img", "/tmp/calque", "us-east-1", "buk", "m.json", "", "log", "occ.json", "")
-	if strings.Contains(cmd, ".jsonl s3://") {
+	cmd := TestRunCommand("img", "/tmp/calque", "us-east-1", "buk", "x", "m.json", "", "log", "occ.json", "")
+	if strings.Contains(cmd, "calque_put /tmp/calque-occ.jsonl") {
 		t.Errorf("no samples key given, but the command still uploads a JSONL:\n%s", cmd)
 	}
 }

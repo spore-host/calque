@@ -411,7 +411,7 @@ func realRun(o realOpts) (err error) {
 	boot := calexec.BootstrapConfig{
 		BaseImage: "vllm/vllm-openai:latest", Bucket: o.bucket, ArtifactPrefix: layout.ArtifactPfx,
 		ManifestKey: layout.ManifestKey, WorkerDir: hostWorkerDir, Region: o.region,
-		LogKey: layout.LogKey, HostMode: hostMode, ModelEnv: o.model,
+		LogKey: layout.LogKey, RunID: layout.RunID, HostMode: hostMode, ModelEnv: o.model,
 		PipPackages: o.pipPackages, PythonVersion: o.pythonVersion,
 		StageFiles: o.stageFiles, RegistryRef: registryRef,
 		BuildDockerfile: buildDockerfile, BuildTag: buildTag,

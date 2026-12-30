@@ -101,6 +101,7 @@ func smoke(o smokeOpts) (err error) {
 	boot := calexec.BootstrapConfig{
 		Bucket: o.bucket, ArtifactPrefix: layout.ArtifactPfx, ManifestKey: layout.ManifestKey,
 		WorkerDir: hostWorkerDir, Region: o.region, HostMode: true, LogKey: layout.LogKey,
+		RunID: layout.RunID,
 	}
 
 	inst := o.instance

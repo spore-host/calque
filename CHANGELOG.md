@@ -9,6 +9,20 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+### Changed
+
+- **What the instance writes to S3 is tagged too** (#234). The bootstrap
+  log, `ramp`'s prep log, done marker, test logs and occupancy files, and
+  `ami bake`'s log and done marker now carry the tags calque's Go writes
+  do: `spore-host:managed-by=calque` and `calque:run-id`, built from the
+  same helper. A lifecycle rule keyed on those tags now finds them. The
+  instance writes them with `aws s3api put-object --tagging` instead of
+  `aws s3 cp`, which can't tag; the instance role already grants
+  `s3:PutObjectTagging` (#227). As from Go, a missing tagging permission
+  never fails a run: the object is written untagged, with a `[tags]
+  WARNING` in the instance's log. `Volume` commits stay untagged: they are
+  your data, meant to outlive the run.
+
 ### Fixed
 
 - **`calque teardown --mode reap` refuses spore.host's infra account**

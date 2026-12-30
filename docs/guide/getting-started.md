@@ -195,7 +195,8 @@ Two different things need permissions, and they're easy to conflate:
    ```
    The S3 statements are scoped to the ONE bucket you passed via `--bucket`
    — nothing account-wide. `s3:PutObjectTagging` (calque#227) lets the
-   instance tag the results and summary it writes. The ECR statements (calque#176) are granted
+   instance tag what it writes: the results and summary, and its logs, done
+   markers and occupancy files (calque#234). The ECR statements (calque#176) are granted
    unconditionally, not just when a given run's script actually pulls a
    registry image, since the role is reused across every future run
    against this bucket rather than recreated per run;
@@ -238,7 +239,7 @@ nothing else:
 | IAM roles + profiles `calque-pool-worker` / `calque-fleet-worker` | `pool-workers` / `fleet-workers` | |
 | Security group `calque-nfs-sg` | `vpc:<vpc-id>` | |
 | Baked AMI and its snapshots | `run:<run-id>` | `calque:baked-image`, `calque:baked-at` |
-| S3 objects calque writes from Go (artifacts, manifest, Dockerfile, results, summary) | `run:<run-id>` | `calque:run-id` (no `spore-host:created`: an object's LastModified says when) |
+| S3 objects calque writes (artifacts, manifest, Dockerfile, results, summary, and the instance's logs, done markers and occupancy files) | `run:<run-id>` | `calque:run-id` (no `spore-host:created`: an object's LastModified says when) |
 
 An instance calque launches through spawn also carries spawn's own
 `spawn:*` tags, and spawn's TTL backstop keys on those, so it still
@@ -253,11 +254,15 @@ calque's, or delete it. `calque pool delete` and the fleet drain likewise
 terminate only workers tagged `spore-host:managed-by=calque`, and delete
 only a queue tagged so.
 
-Not tagged yet: objects the instance writes with the AWS CLI rather than
-from Go (the bootstrap log, the `ami bake` done marker and log, the
-occupancy files, and `Volume` commits via `aws s3 sync`), since `aws s3 cp`
-can't tag. A message retention period expires a queue's messages, never
-the queue itself; a leftover queue stays until it is deleted.
+The instance writes its own logs, done markers and occupancy files (the
+bootstrap log, `ramp`'s prep and test logs, `ami bake`'s log and done
+marker) with `aws s3api put-object --tagging`, since `aws s3 cp` can't tag
+(calque#234). If its role lacks `s3:PutObjectTagging`, it writes them
+untagged and says so with a `[tags] WARNING` in its log, as calque's Go
+writes do. Not tagged: `Volume` commits (`aws s3 sync` to `volumes/<name>`),
+which are your data, meant to outlive the run. A message retention period
+expires a queue's messages, never the queue itself; a leftover queue stays
+until it is deleted.
 
 **One thing that's NOT per-run**: the IAM role+instance profile itself is
 created ONCE PER BUCKET and REUSED across every subsequent real run

@@ -113,6 +113,7 @@ func runRamp(o rampOpts) (err error) {
 	prep := calexec.SessionPrep{
 		BaseImage: "vllm/vllm-openai:latest", Bucket: o.bucket, WorkerDir: hostWorkerDir,
 		Region: o.region, LogKey: sessBase + "/prep.log", DoneKey: sessBase + "/prep.done",
+		RunID: o.runID,
 	}
 
 	// AZ sweep (offered ∩ default-subnet), per candidate region (calque#95):
@@ -295,7 +296,7 @@ func runRung(ctx context.Context, sc *spawnaws.Client, s3c *s3.Client, o rampOpt
 	// container, so the INFERENCE-WINDOW re-average (#71) happens here, not in warmd.
 	occKey := rungBase + "/occupancy-host.json"
 	occSamplesKey := rungBase + "/occupancy-host.jsonl"
-	cmd := calexec.TestRunCommand("vllm/vllm-openai:latest", hostWorkerDir, o.region, o.bucket, layout.ManifestKey, o.model, layout.LogKey, occKey, occSamplesKey)
+	cmd := calexec.TestRunCommand("vllm/vllm-openai:latest", hostWorkerDir, o.region, o.bucket, layout.RunID, layout.ManifestKey, o.model, layout.LogKey, occKey, occSamplesKey)
 	fmt.Printf("[N=%d] running warmd-in-docker over SSM (model load once, %d items)...\n", n, n)
 	// SSM RunShellScript blocks until the command finishes or the timeout; give it
 	// room for model load (~2min) + N generations.
