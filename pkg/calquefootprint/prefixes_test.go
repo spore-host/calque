@@ -51,3 +51,23 @@ func TestS3PrefixesCoverEveryWriter(t *testing.T) {
 		}
 	}
 }
+
+// TestObjectPatternCoversEveryPrefix (calque#278): an object under each of
+// S3Prefixes is named like calque's, so the footprint never lists one its
+// teardown refuses as not calque's; a key outside them, or a bare prefix, is
+// not.
+func TestObjectPatternCoversEveryPrefix(t *testing.T) {
+	for _, p := range S3Prefixes {
+		if !matchesName(TypeObject, p+"r1/log") {
+			t.Errorf("an object under %s is not named like calque's", p)
+		}
+		if matchesName(TypeObject, p) {
+			t.Errorf("the bare prefix %s is named like an object of calque's", p)
+		}
+	}
+	for _, k := range []string{"results/r1/out.json", "notes.txt", "xruns/r1/log", "sessionsx/r1/log"} {
+		if matchesName(TypeObject, k) {
+			t.Errorf("%s is named like calque's", k)
+		}
+	}
+}

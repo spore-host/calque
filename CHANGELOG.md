@@ -37,8 +37,11 @@ per [semver.org](https://semver.org/#spec-item-4).
   runs** (#278). They listed only `runs/`, `fleet/` and `ami-bake/` in a
   caller's bucket, so the objects `ramp` writes under `sessions/<run-id>/`
   and `calque spawn` under `spawn/<run-id>/` were never reported or
-  removed. A test now reads the commands' source and fails if a command
-  writes under a prefix the footprint does not list.
+  removed. calque's name pattern for its objects is now built from the same
+  list, so teardown deletes what the footprint lists under the new prefixes
+  instead of refusing it as not named like calque's. A test now reads the
+  commands' source and fails if a command writes under a prefix the
+  footprint does not list.
 
 - **`calque teardown --mode reap` refuses spore.host's infra account**
   (#273). With credentials for 966362334030 it now stops before it reads the
