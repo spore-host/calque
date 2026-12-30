@@ -532,13 +532,35 @@ type latency struct {
 	mu    sync.Mutex
 	calls int
 	first time.Time
+	slept time.Duration // how long the sleeps took, all told
 }
 
-func (l *latency) aws(_, _, _ string, in any) error {
+// sleep sleeps l.d and counts the call, and how long the sleep took: on a
+// loaded machine (or under -race) a sleep runs long, and unit says by how much.
+func (l *latency) sleep() {
+	t0 := time.Now()
 	time.Sleep(l.d)
+	took := time.Since(t0)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.calls++
+	l.slept += took
+}
+
+// unit is how long a call's latency took on average, l.d on an idle machine.
+func (l *latency) unit() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.calls == 0 || l.slept < l.d {
+		return l.d
+	}
+	return l.slept / time.Duration(l.calls)
+}
+
+func (l *latency) aws(_, _, _ string, in any) error {
+	l.sleep()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	// The plan's first step is an instance profile: its delete starts
 	// with RemoveRoleFromInstanceProfile on the real name.
 	if r, ok := in.(*iam.RemoveRoleFromInstanceProfileInput); ok && l.first.IsZero() && !permission.IsProbeName(aws.ToString(r.InstanceProfileName)) {
@@ -547,12 +569,7 @@ func (l *latency) aws(_, _, _ string, in any) error {
 	return nil
 }
 
-func (l *latency) dynamo(context.Context, string) {
-	time.Sleep(l.d)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.calls++
-}
+func (l *latency) dynamo(context.Context, string) { l.sleep() }
 
 func seventeenRegions() []string {
 	return []string{"us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "eu-west-1", "eu-west-2", "eu-west-3",
@@ -566,27 +583,23 @@ func seventeenRegions() []string {
 // claims with the 15 s lastmile needs left and ends inside the 30 s. The full
 // Inventory that the last mile used before (every region one after the other,
 // AMIs and snapshots too) does not fit.
+//
+// What is scaled is the latencies alone (calque#286). Each run is measured
+// again with no latency, on the same machine just before, and that overhead
+// (the fakes, the scheduler, -race) is taken off; and a latency is counted as
+// long as its sleeps took on average, not lat, since on a loaded machine they
+// run long. So the depth, in calls one after the other, is what is scaled.
 func TestLastMileReapFitsItsBudget(t *testing.T) {
 	const lat = 10 * time.Millisecond
 	const slow = 150 * time.Millisecond
 	const scale = slow / lat
-	l := &latency{d: lat}
-	a := lmIAMAccount(seventeenRegions()...)
-	w := newReapWorld(t, a)
-	w.seedStaleTeardown(t)
-	a.Hook, w.dynamo.Hook = l.aws, l.dynamo
-	env := w.env()
-	start := time.Now()
-	realMain([]string{"pool", "list"}, env, w.command(0))
-	total := time.Since(start)
-	if a.HasRole(lmRealRun) || a.HasRole(calquefootprint.PoolWorkerRole) {
-		t.Fatalf("the resume did not finish:\n%s", w.logText())
-	}
-	l.mu.Lock()
-	pre, calls := l.first.Sub(start), l.calls
-	l.mu.Unlock()
-	t.Logf("%d calls; first delete after %s (%d latencies deep), done after %s (%d deep); at %s a call: %s and %s",
-		calls, pre.Round(time.Millisecond), pre/lat, total.Round(time.Millisecond), total/lat, slow, pre*scale, total*scale)
+	basePre, baseTotal, _, _ := resumeTimed(t, 0)
+	pre, total, calls, unit := resumeTimed(t, lat)
+	// In lat units: depth*lat, scaled by slow/lat as before.
+	pre, total = max(pre-basePre, 0)*lat/unit, max(total-baseTotal, 0)*lat/unit
+	t.Logf("%d calls, a latency taking %s; first delete after %s (%d latencies deep), done after %s (%d deep), without the %s and %s of overhead; at %s a call: %s and %s",
+		calls, unit.Round(time.Microsecond), pre.Round(time.Millisecond), pre/lat, total.Round(time.Millisecond), total/lat,
+		basePre.Round(time.Millisecond), baseTotal.Round(time.Millisecond), slow, pre*scale, total*scale)
 	if pre*scale >= lastMileResumeWait-15*time.Second {
 		t.Errorf("at %s a call the claim would come after %s, past the %s lastmile leaves for it", slow, pre*scale, lastMileResumeWait-15*time.Second)
 	}
@@ -595,21 +608,12 @@ func TestLastMileReapFitsItsBudget(t *testing.T) {
 	}
 
 	// The full, sequential Inventory over the same account, for comparison.
-	b := lmIAMAccount(seventeenRegions()...)
-	lb := &latency{d: lat}
-	b.Hook = lb.aws
-	start = time.Now()
-	if _, err := calquefootprint.Inventory(context.Background(), calquefootprint.ClientsFromConfig(b.Config()),
-		calquefootprint.Options{Account: fpAcct, Regions: seventeenRegions(), AllRegions: true}, fpNow); err != nil {
-		t.Fatal(err)
+	depth := func(resume bool) time.Duration {
+		base, _ := inventoryTimed(t, 0, resume)
+		took, unit := inventoryTimed(t, lat, resume)
+		return max(took-base, 0) * lat / unit
 	}
-	full := time.Since(start)
-	start = time.Now()
-	if _, err := calquefootprint.ResumeInventory(context.Background(), calquefootprint.ClientsFromConfig(b.Config()),
-		calquefootprint.Options{Account: fpAcct, Regions: seventeenRegions(), AllRegions: true}, fpNow); err != nil {
-		t.Fatal(err)
-	}
-	resume := time.Since(start)
+	full, resume := depth(false), depth(true)
 	t.Logf("Inventory %s (%d deep, %s at %s a call); ResumeInventory %s (%d deep, %s)",
 		full.Round(time.Millisecond), full/lat, full*scale, slow, resume.Round(time.Millisecond), resume/lat, resume*scale)
 	if full*scale < lastMileResumeWait/4 {
@@ -618,4 +622,48 @@ func TestLastMileReapFitsItsBudget(t *testing.T) {
 	if resume*scale >= lastMileResumeWait/4 {
 		t.Errorf("ResumeInventory at %s a call takes %s, past the footprint's %s", slow, resume*scale, lastMileResumeWait/4)
 	}
+}
+
+// resumeTimed runs the last mile's resume of a stale teardown in an account
+// with 17 enabled regions, every AWS and DynamoDB call taking lat, and
+// returns how long it took to reach its first delete and to end, how many
+// calls it made, and how long a latency took on average (latency.unit).
+func resumeTimed(t *testing.T, lat time.Duration) (pre, total time.Duration, calls int, unit time.Duration) {
+	t.Helper()
+	l := &latency{d: lat}
+	a := lmIAMAccount(seventeenRegions()...)
+	w := newReapWorld(t, a)
+	w.seedStaleTeardown(t)
+	a.Hook, w.dynamo.Hook = l.aws, l.dynamo
+	env := w.env()
+	start := time.Now()
+	realMain([]string{"pool", "list"}, env, w.command(0))
+	total = time.Since(start)
+	if a.HasRole(lmRealRun) || a.HasRole(calquefootprint.PoolWorkerRole) {
+		t.Fatalf("the resume did not finish:\n%s", w.logText())
+	}
+	unit = l.unit()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.first.Sub(start), total, l.calls, unit
+}
+
+// inventoryTimed is how long calquefootprint.Inventory (or, with resume,
+// ResumeInventory) takes over that account, every AWS call taking lat, and
+// how long a latency took on average (latency.unit).
+func inventoryTimed(t *testing.T, lat time.Duration, resume bool) (took, unit time.Duration) {
+	t.Helper()
+	b := lmIAMAccount(seventeenRegions()...)
+	l := &latency{d: lat}
+	b.Hook = l.aws
+	read := calquefootprint.Inventory
+	if resume {
+		read = calquefootprint.ResumeInventory
+	}
+	start := time.Now()
+	if _, err := read(context.Background(), calquefootprint.ClientsFromConfig(b.Config()),
+		calquefootprint.Options{Account: fpAcct, Regions: seventeenRegions(), AllRegions: true}, fpNow); err != nil {
+		t.Fatal(err)
+	}
+	return time.Since(start), l.unit()
 }
