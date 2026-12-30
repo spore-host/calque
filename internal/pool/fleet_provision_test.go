@@ -3,9 +3,13 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/spore-host/calque/internal/shq/shqtest"
 	"github.com/spore-host/libs/tags"
 )
 
@@ -64,10 +68,10 @@ func TestFleetWorkerPolicy_DoesNotCollideWithPoolPolicy(t *testing.T) {
 func TestBuildFleetWorkerBootstrapCommandIsShellSafe(t *testing.T) {
 	cmd := buildFleetWorkerBootstrapCommand("run-abc", "us-east-1", "s3://bucket/artifacts", "/tmp/calque-fleet", "/opt/calque runner/runner.py", "1m", 900)
 	for _, want := range []string{
-		`--run-id "run-abc"`,
-		`--region "us-east-1"`,
-		`--runner-path "/opt/calque runner/runner.py"`,
-		`--idle-timeout "1m"`,
+		`--run-id run-abc`,
+		`--region us-east-1`,
+		`--runner-path '/opt/calque runner/runner.py'`,
+		`--idle-timeout 1m`,
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("bootstrap command missing %q; got: %s", want, cmd)
@@ -216,5 +220,29 @@ func TestDiscoverFleetWorkerInstances_EmptyIsNotAnError(t *testing.T) {
 	}
 	if len(workers) != 0 {
 		t.Errorf("workers = %v, want empty for a run with no tagged workers", workers)
+	}
+}
+
+// TestBuildFleetWorkerBootstrapCommand_ValuesAreOneWord (calque#279): the
+// worker dir, artifact URI and every warmd fleet argument reach their command
+// as exactly the one argument they were, and nothing in them runs. Run under
+// bash (the script sets pipefail), with stub commands; the worker dir is real,
+// so `cd` and ./warmd run.
+func TestBuildFleetWorkerBootstrapCommand_ValuesAreOneWord(t *testing.T) {
+	bash := shqtest.Bash(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "aws", "python3", "mkdir", "chmod", "sudo")
+			wd := filepath.Join(sb.Root, "w", v)
+			sb.Stub(wd + "/warmd")
+			cmd := buildFleetWorkerBootstrapCommand(v, v, "s3://"+v+"/fleet/"+v+"/artifacts/", wd, v, v, 900)
+			shqtest.Syntax(t, bash, cmd)
+			shqtest.Expect(t, fmt.Sprintf("%q", v), sb.Run(bash, cmd), cmd,
+				[]string{"mkdir", "-p", wd},
+				[]string{"aws", "s3", "cp", "--recursive", "s3://" + v + "/fleet/" + v + "/artifacts/", wd + "/"},
+				[]string{"chmod", "+x", wd + "/warmd"},
+				[]string{"warmd", "fleet", "--run-id", v, "--region", v, "--runner-path", v, "--idle-timeout", v, "--visibility-timeout", "900"})
+		})
 	}
 }

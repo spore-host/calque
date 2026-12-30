@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/spore-host/calque/internal/calquetags"
 	"github.com/spore-host/calque/internal/lifecyclemark"
+	"github.com/spore-host/calque/internal/shq"
 	"github.com/spore-host/cohort"
 	"github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
@@ -74,21 +76,22 @@ func fleetWorkerGrant(account string, cfg FleetCreateConfig) workerGrant {
 // too, mirroring BootstrapConfig.Command's own sync-then-invoke shape
 // (mkdir, aws s3 cp --recursive, chmod +x) rather than assuming the
 // binary is already present.
+//
+// Every value is one shell word (shq.Quote, calque#279), as in
+// buildWorkerBootstrapCommand.
 func buildFleetWorkerBootstrapCommand(runID, region, artifactS3URI, workerDir, runnerPath, idleTimeout string, visibilityTimeout int) string {
-	warmdCmd := fmt.Sprintf(
-		"warmd fleet --run-id %q --region %q --runner-path %q --idle-timeout %q --visibility-timeout %d",
-		runID, region, runnerPath, idleTimeout, visibilityTimeout,
-	)
+	warmdCmd := shq.Join("./warmd", "fleet", "--run-id", runID, "--region", region, "--runner-path", runnerPath,
+		"--idle-timeout", idleTimeout, "--visibility-timeout", strconv.Itoa(visibilityTimeout))
 	lines := []string{
 		"#!/bin/bash",
 		"exec > /tmp/calque-fleet-worker-bootstrap.log 2>&1",
 		"set -euxo pipefail",
 		"command -v aws >/dev/null || (sudo apt-get update && sudo apt-get install -y awscli)",
 		"command -v python3 >/dev/null || (sudo apt-get update && sudo apt-get install -y python3)",
-		fmt.Sprintf("mkdir -p %s", workerDir),
-		fmt.Sprintf("aws s3 cp --recursive %s/ %s/", strings.TrimSuffix(artifactS3URI, "/"), workerDir),
-		fmt.Sprintf("chmod +x %s/warmd", workerDir),
-		fmt.Sprintf("cd %s && ./%s", workerDir, warmdCmd),
+		"mkdir -p " + shq.Quote(workerDir),
+		"aws s3 cp --recursive " + shq.Quote(strings.TrimSuffix(artifactS3URI, "/")+"/") + " " + shq.Quote(workerDir+"/"),
+		"chmod +x " + shq.Quote(workerDir+"/warmd"),
+		"cd " + shq.Quote(workerDir) + " && " + warmdCmd,
 	}
 	return strings.Join(lines, "\n")
 }

@@ -1,11 +1,13 @@
 package image
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 func mapBatchImage() ir.Image {
@@ -394,5 +396,68 @@ func TestLocalCopyStagingLeaks(t *testing.T) {
 	}
 	if rep.Len() == 0 {
 		t.Error("add_local_dir must leak the build-context staging requirement")
+	}
+}
+
+// TestRender_RunArgsAreOneWord (calque#279): a RUN line's shell gets each
+// pip_install, uv_pip_install, apt_install and --pip package as exactly the
+// one argument it was, and runs nothing in it. "torch>=2.4" is a version
+// spec, not a redirect to a file named "=2.4". A newline cannot reach a RUN
+// line's shell intact (a Dockerfile instruction ends at one), so values with
+// one are left out.
+func TestRender_RunArgsAreOneWord(t *testing.T) {
+	values := []string{"torch>=2.4", "numpy<2", "transformers[torch]"}
+	for _, v := range shqtest.Values {
+		if !strings.Contains(v, "\n") {
+			values = append(values, v)
+		}
+	}
+	shells := shqtest.Shells(t)
+	for i, v := range values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "pip3", "uv", "apt-get", "rm")
+			img := ir.Image{Base: "debian_slim", Steps: []ir.ImageStep{
+				{Method: "debian_slim"},
+				{Method: "pip_install", Args: []string{v}},
+				{Method: "uv_pip_install", Args: []string{v}},
+				{Method: "apt_install", Args: []string{v}},
+			}}
+			df, err := Render(Spec{Image: img, PipPackages: []string{v}}, "s.py", &leak.Report{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The RUN lines holding v: not calque's own python3 install
+			// (continued over lines) or its `pip3 install uv || true`. rm is
+			// a stub: the apt line ends `rm -rf /var/lib/apt/lists/*`.
+			want := map[string][]string{
+				"RUN pip3 install --no-cache-dir ":                                  {"pip3", "install", "--no-cache-dir", v},
+				"RUN uv pip install --system ":                                      {"uv", "pip", "install", "--system", v},
+				"RUN apt-get update && apt-get install -y --no-install-recommends ": {"apt-get", "install", "-y", "--no-install-recommends", v},
+			}
+			ran := 0
+			for _, line := range strings.Split(df, "\n") {
+				if strings.HasSuffix(line, " \\") || line == "RUN pip3 install --no-cache-dir uv || true" {
+					continue
+				}
+				for prefix, argv := range want {
+					if !strings.HasPrefix(line, prefix) {
+						continue
+					}
+					ran++
+					cmd := strings.TrimPrefix(line, "RUN ")
+					for _, sh := range shells {
+						r := sb.Run(sh, cmd)
+						if r.Exit != 0 || len(r.Pwned) > 0 || !r.Has(argv...) {
+							t.Errorf("%s %q: exit %d, ran a command from a value: %q; calls %v, want %q\nstderr:\n%s\n%s",
+								sh, v, r.Exit, r.Pwned, r.Calls, argv, r.Stderr, cmd)
+						}
+					}
+				}
+			}
+			if ran != 4 { // pip_install and --pip are both pip3 lines
+				t.Errorf("%q: found %d RUN lines to run, want 4:\n%s", v, ran, df)
+			}
+		})
 	}
 }

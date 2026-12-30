@@ -15,6 +15,7 @@ import (
 
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/shq"
 )
 
 // baseImages maps Modal image bases to concrete Docker base images. For the spike
@@ -320,9 +321,15 @@ func Digest(dockerfile string) string {
 	return fmt.Sprintf("%x", sum)[:16]
 }
 
-// quoteJoin renders args as a space-joined, shell-safe list. Package names rarely
-// need quoting, but a version spec like "torch==2.4.1" is fine unquoted; anything
-// with spaces gets quoted.
+// quoteJoin renders args as a space-joined list of shell words, for the RUN
+// lines that install them (calque#279). A plain package name or a version spec
+// like "torch==2.4.1" stays unquoted; anything else the shell would read
+// (spaces, quotes, "torch>=2.4" redirecting to a file, $, globs) is
+// single-quoted by shq.Quote, as Python's shlex.quote would. Go's %q is not
+// shell quoting: inside its double quotes the shell still expands $ and `.
+//
+// Shell quoting cannot carry a newline through a Dockerfile, whose
+// instructions end at one: an arg holding a newline still breaks its RUN line.
 func quoteJoin(args []string) string {
 	cp := append([]string(nil), args...)
 	// stable order only for pip-like package lists where order is immaterial to
@@ -330,15 +337,7 @@ func quoteJoin(args []string) string {
 	if looksLikePackages(cp) {
 		sort.Strings(cp)
 	}
-	parts := make([]string, len(cp))
-	for i, a := range cp {
-		if strings.ContainsAny(a, " \t\"'") {
-			parts[i] = fmt.Sprintf("%q", a)
-		} else {
-			parts[i] = a
-		}
-	}
-	return strings.Join(parts, " ")
+	return shq.Join(cp...)
 }
 
 func looksLikePackages(args []string) bool {

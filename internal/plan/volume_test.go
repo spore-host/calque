@@ -1,11 +1,14 @@
 package plan
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 func TestResolveVolumesDeterministicPrefix(t *testing.T) {
@@ -94,5 +97,32 @@ func TestNoVolumesNoMounts(t *testing.T) {
 	app := ir.App{Script: "s.py", Classes: []ir.Class{{Name: "C"}}}
 	if got := ResolveVolumes(app, rep); len(got) != 0 {
 		t.Errorf("no volumes -> no mounts, got %+v", got)
+	}
+}
+
+// TestVolumeCommands_ValuesAreOneWord (calque#279): a Volume's mount path
+// (from the user's own script) and its S3 URI reach mkdir and aws s3 sync as
+// exactly the one argument they were, both ways, under bash and dash, and
+// nothing in them runs.
+func TestVolumeCommands_ValuesAreOneWord(t *testing.T) {
+	shells := shqtest.Shells(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "aws", "mkdir")
+			m := VolumeMount{Name: v, S3Prefix: "volumes/" + v + "/", MountPath: "/weights/" + v}
+			uri := m.URI(v)
+			sync := strings.Join(SyncCommands(v, []VolumeMount{m}), "\n")
+			commit := strings.Join(CommitCommands(v, []VolumeMount{m}), "\n")
+			for _, sh := range shells {
+				shqtest.Syntax(t, sh, sync)
+				shqtest.Expect(t, fmt.Sprintf("%s sync %q", sh, v), sb.Run(sh, sync), sync,
+					[]string{"mkdir", "-p", m.MountPath},
+					[]string{"aws", "s3", "sync", "--no-progress", uri, m.MountPath})
+				shqtest.Syntax(t, sh, commit)
+				shqtest.Expect(t, fmt.Sprintf("%s commit %q", sh, v), sb.Run(sh, commit), commit,
+					[]string{"aws", "s3", "sync", "--no-progress", m.MountPath, uri})
+			}
+		})
 	}
 }

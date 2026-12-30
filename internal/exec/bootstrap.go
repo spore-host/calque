@@ -107,6 +107,7 @@ type BootstrapConfig struct {
 	// or docker-mode run invocation — the mount must be live before @enter
 	// runs, in either mode. nil/empty (the default) is a no-op, reproducing
 	// prior behavior byte-for-byte for every script with no CloudBucketMount.
+	// Spliced as they are: plan.MountCommands quotes their values (calque#279).
 	CloudBucketMountLines []string
 	// NFSMountLines are already-rendered shell lines (calque#91 Workstream B)
 	// that mount every resolved modal.NetworkFileSystem.from_name(...) via
@@ -121,7 +122,8 @@ type BootstrapConfig struct {
 	// HostMode or docker-mode run invocation — the mount must be live before
 	// @enter runs, in either mode). nil/empty (the default) is a no-op,
 	// reproducing prior behavior byte-for-byte for every script with no
-	// NetworkFileSystem.
+	// NetworkFileSystem. Spliced as they are: plan.NFSMountCommands quotes
+	// their values (calque#279).
 	NFSMountLines []string
 }
 
@@ -157,6 +159,12 @@ func isECRHostname(ref string) (region string, ok bool) {
 //
 // NOTE: we build this string ourselves because spawn exposes no headless
 // container/ECR primitive yet (spawn#351/#353). Flagged as an integration leak.
+//
+// Every value interpolated into the script (the worker dir, the artifact and
+// manifest URIs, the region, the Python version and packages, the images and
+// registry host, the build tag, the model, the staged files) is one shell word
+// (ShellQuote), wherever it came from (calque#279). $PATH and $HOME stay
+// outside the quotes, to be expanded on the instance.
 func (b BootstrapConfig) Command() string {
 	wd := b.WorkerDir
 	if wd == "" {
@@ -184,10 +192,10 @@ func (b BootstrapConfig) Command() string {
 		"set -euxo pipefail",
 		// Host prep: ensure aws cli is present (DL AMIs have it).
 		"command -v aws >/dev/null || (sudo apt-get update && sudo apt-get install -y awscli)",
-		fmt.Sprintf("mkdir -p %s", wd),
+		"mkdir -p "+ShellQuote(wd),
 		// Pull tiny worker artifacts from S3 (warmd binary + python scripts).
-		fmt.Sprintf("aws s3 cp --recursive %s/ %s/", art, wd),
-		fmt.Sprintf("chmod +x %s/warmd", wd),
+		"aws s3 cp --recursive "+ShellQuote(art+"/")+" "+ShellQuote(wd+"/"),
+		"chmod +x "+ShellQuote(wd+"/warmd"),
 	)
 	if len(b.StageFiles) > 0 {
 		urls := make([]string, 0, len(b.StageFiles))
@@ -198,8 +206,8 @@ func (b BootstrapConfig) Command() string {
 		for _, u := range urls {
 			dest := b.StageFiles[u]
 			lines = append(lines,
-				fmt.Sprintf("sudo mkdir -p %q", filepath.Dir(dest)),
-				fmt.Sprintf("sudo curl -LsSf %q -o %q", u, dest),
+				"sudo mkdir -p "+ShellQuote(filepath.Dir(dest)),
+				"sudo curl -LsSf "+ShellQuote(u)+" -o "+ShellQuote(dest),
 			)
 		}
 	}
@@ -239,8 +247,8 @@ func (b BootstrapConfig) Command() string {
 		lines = append(lines,
 			"command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh",
 			`export PATH="$HOME/.local/bin:$PATH"`,
-			fmt.Sprintf("uv python install %s", pyVer),
-			fmt.Sprintf("uv venv --python %s %s/.venv", pyVer, wd),
+			"uv python install "+ShellQuote(pyVer),
+			"uv venv --python "+ShellQuote(pyVer)+" "+ShellQuote(wd+"/.venv"),
 		)
 		{
 			// calque#200: "modal" is ALWAYS installed, mirroring
@@ -287,10 +295,10 @@ func (b BootstrapConfig) Command() string {
 			// expecting a uv binary inside .venv/bin.
 			quoted := make([]string, len(names))
 			for i, p := range names {
-				quoted[i] = fmt.Sprintf("%q", p)
+				quoted[i] = ShellQuote(p)
 			}
 			lines = append(lines,
-				fmt.Sprintf("uv pip install --python %s/.venv/bin/python3 %s", wd, strings.Join(quoted, " ")),
+				"uv pip install --python "+ShellQuote(wd+"/.venv/bin/python3")+" "+strings.Join(quoted, " "),
 			)
 		}
 		// warmd itself reads the interpreter path from the MANIFEST's
@@ -312,8 +320,8 @@ func (b BootstrapConfig) Command() string {
 		// not just a plain pip package name) resolves correctly
 		// without the body needing to know the venv's absolute path.
 		lines = append(lines,
-			fmt.Sprintf(`export PATH="%s/.venv/bin:$PATH"`, wd),
-			fmt.Sprintf("AWS_REGION=%s %s/warmd run --manifest %s", b.Region, wd, manifest),
+			`export PATH=`+ShellQuote(wd+"/.venv/bin")+`:"$PATH"`,
+			"AWS_REGION="+ShellQuote(b.Region)+" "+ShellQuote(wd+"/warmd")+" run --manifest "+ShellQuote(manifest),
 		)
 		return strings.Join(lines, "\n")
 	}
@@ -337,8 +345,8 @@ func (b BootstrapConfig) Command() string {
 		// FROM line is a private ECR ref (RegistryRef names that base in
 		// that case — see BuildDockerfile's doc).
 		lines = append(lines,
-			fmt.Sprintf("aws ecr get-login-password --region %s | sudo docker login --username AWS --password-stdin %s",
-				region, strings.SplitN(pullImage, "/", 2)[0]),
+			"aws ecr get-login-password --region "+ShellQuote(region)+
+				" | sudo docker login --username AWS --password-stdin "+ShellQuote(strings.SplitN(pullImage, "/", 2)[0]),
 		)
 	}
 
@@ -358,12 +366,12 @@ func (b BootstrapConfig) Command() string {
 		// machine, no second/throwaway instance.
 		runImage = b.BuildTag
 		lines = append(lines,
-			fmt.Sprintf("sudo docker build -t %s -f %s/Dockerfile %s", b.BuildTag, wd, wd),
+			"sudo docker build -t "+ShellQuote(b.BuildTag)+" -f "+ShellQuote(wd+"/Dockerfile")+" "+ShellQuote(wd),
 		)
 	} else {
 		lines = append(lines,
 			// Pull the base inference image (fast from within AWS). sudo: see above.
-			fmt.Sprintf("sudo docker pull %s", pullImage),
+			"sudo docker pull "+ShellQuote(pullImage),
 		)
 	}
 
@@ -371,19 +379,19 @@ func (b BootstrapConfig) Command() string {
 	// "permission denied ... docker.sock" otherwise). Run docker under sudo.
 	dockerRun := []string{
 		"sudo docker run --rm --gpus all",
-		fmt.Sprintf("-e AWS_REGION=%s", b.Region),
+		"-e AWS_REGION=" + ShellQuote(b.Region),
 		// HF cache on the host (mounted) so a re-run doesn't re-download weights.
 		"-e HF_HOME=/root/.cache/huggingface -v /root/.cache/huggingface:/root/.cache/huggingface",
-		fmt.Sprintf("-v %s:%s", wd, wd),
+		"-v " + ShellQuote(wd+":"+wd),
 	}
 	if b.ModelEnv != "" {
 		// @enter reads CALQUE_MODEL to pick which HF model vLLM loads.
-		dockerRun = append(dockerRun, fmt.Sprintf("-e CALQUE_MODEL=%s", b.ModelEnv))
+		dockerRun = append(dockerRun, "-e CALQUE_MODEL="+ShellQuote(b.ModelEnv))
 	}
 	dockerRun = append(dockerRun,
-		"--entrypoint "+wd+"/warmd",
-		runImage,
-		"run --manifest "+manifest,
+		"--entrypoint "+ShellQuote(wd+"/warmd"),
+		ShellQuote(runImage),
+		"run --manifest "+ShellQuote(manifest),
 	)
 	lines = append(lines,
 		// Run the worker: GPU on, artifacts mounted, AWS creds via instance role

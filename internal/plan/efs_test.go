@@ -1,11 +1,14 @@
 package plan
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 // TestResolveNetworkFileSystemsDeduped mirrors
@@ -147,3 +150,27 @@ func TestNFSMountCommandsMountOptions(t *testing.T) {
 // DescribeMountTargets/CreateSecurityGroup/AuthorizeSecurityGroupIngress.
 // Only ResolveNetworkFileSystems (pure Go, no AWS client) has offline
 // coverage, mirroring ResolveCloudBucketMounts/ResolveVolumes.
+
+// TestNFSMountCommands_ValuesAreOneWord (calque#279): the mount path (from
+// the user's own script), the DNS name and the mount options each reach mkdir
+// and mount as exactly the one argument they were, under bash and dash, and
+// nothing in them runs.
+func TestNFSMountCommands_ValuesAreOneWord(t *testing.T) {
+	general := NFSMountCommands([]NFSMountResolved{{MountPath: "/shared", Name: "fs"}}, map[string]string{"fs": "fs.example"})
+	opts := strings.Fields(general[len(general)-1])[4]
+	shells := shqtest.Shells(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "mount.nfs4", "mount", "mkdir", "sudo")
+			m := NFSMountResolved{MountPath: "/shared/" + v, Name: v}
+			script := strings.Join(NFSMountCommands([]NFSMountResolved{m}, map[string]string{v: "fs-" + v + ".efs"}), "\n")
+			for _, sh := range shells {
+				shqtest.Syntax(t, sh, script)
+				shqtest.Expect(t, fmt.Sprintf("%s %q", sh, v), sb.Run(sh, script), script,
+					[]string{"mkdir", "-p", m.MountPath},
+					[]string{"mount", "-t", "nfs4", "-o", opts, "fs-" + v + ".efs:/", m.MountPath})
+			}
+		})
+	}
+}

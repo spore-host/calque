@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
 	"github.com/spore-host/calque/internal/calquetags"
+	"github.com/spore-host/calque/internal/shq/shqtest"
 	"github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/taskcohort"
@@ -62,10 +64,10 @@ func TestWorkerPolicyScopesToThisPoolOnly(t *testing.T) {
 func TestBuildWorkerBootstrapCommandIsShellSafe(t *testing.T) {
 	cmd := buildWorkerBootstrapCommand("resnet-50", "us-east-1", "/opt/calque runner/runner.py", "30m", 900)
 	for _, want := range []string{
-		`--model "resnet-50"`,
-		`--region "us-east-1"`,
-		`--runner-path "/opt/calque runner/runner.py"`,
-		`--idle-timeout "30m"`,
+		`--model resnet-50`,
+		`--region us-east-1`,
+		`--runner-path '/opt/calque runner/runner.py'`,
+		`--idle-timeout 30m`,
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("bootstrap command missing %q; got: %s", want, cmd)
@@ -698,5 +700,26 @@ func TestScaleWorkersCore_RejectsNonPositiveAddWorkers(t *testing.T) {
 	}
 	if err := ScaleWorkers(context.Background(), nil, CreateConfig{Model: "resnet", InstanceType: "g5.xlarge"}, -1); err == nil {
 		t.Fatal("ScaleWorkers with addWorkers=-1 should error, got nil")
+	}
+}
+
+// TestBuildWorkerBootstrapCommand_ValuesAreOneWord (calque#279): the pool
+// worker's command is appended to its user data, a shell script. Each value
+// reaches warmd as exactly the one argument it was, under bash and dash, and
+// nothing in it runs: Go's %q, which this used, still lets the shell expand
+// $( ) and backticks inside its double quotes.
+func TestBuildWorkerBootstrapCommand_ValuesAreOneWord(t *testing.T) {
+	shells := shqtest.Shells(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "warmd")
+			cmd := buildWorkerBootstrapCommand(v, v, v, v, 900)
+			for _, sh := range shells {
+				shqtest.Syntax(t, sh, cmd)
+				shqtest.Expect(t, fmt.Sprintf("%s %q", sh, v), sb.Run(sh, cmd), cmd,
+					[]string{"warmd", "pool", "--model", v, "--region", v, "--runner-path", v, "--idle-timeout", v, "--visibility-timeout", "900"})
+			}
+		})
 	}
 }

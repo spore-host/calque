@@ -1,10 +1,10 @@
 package exec
 
 import (
-	"regexp"
 	"strings"
 
 	"github.com/spore-host/calque/internal/calquetags"
+	"github.com/spore-host/calque/internal/shq"
 )
 
 // S3PutFunc is the shell function a script calque runs on an instance writes
@@ -70,22 +70,9 @@ func S3PutCall(file, key string) string {
 	return S3PutFunc + " " + ShellQuote(file) + " " + ShellQuote(key)
 }
 
-// shellSafe matches a word no POSIX shell expands or splits, so ShellQuote
-// can leave it as it is.
-var shellSafe = regexp.MustCompile(`^[A-Za-z0-9@%+=:,./_-]+$`)
-
-// ShellQuote returns s as one shell word: unchanged when it holds only
-// characters a shell gives no meaning (shellSafe), and otherwise in single
-// quotes, each single quote in s ending the quoted run, escaped, and starting
-// a new one. Quoting a whole command this way nests:
-// `trap ` + ShellQuote(cmd) + ` EXIT` runs cmd as written, whatever cmd's
-// own quoted words hold.
-func ShellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	if shellSafe.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+// ShellQuote returns s as one shell word (shq.Quote): unchanged when it
+// holds only characters a shell gives no meaning, and otherwise in single
+// quotes. Quoting a whole command this way nests: `trap ` + ShellQuote(cmd) +
+// ` EXIT` runs cmd as written, whatever cmd's own quoted words hold. Every
+// value an instance script interpolates goes through it (calque#279).
+func ShellQuote(s string) string { return shq.Quote(s) }

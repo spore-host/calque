@@ -3,9 +3,12 @@ package mps
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 // TestRequireOptInRefusesByDefault proves the opt-in gate blocks any
@@ -185,4 +188,66 @@ func TestCoordinatorConcurrentAccessDoesNotRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+// TestDaemonScripts_ValuesAreOneWord (calque#279): the pipe and log
+// directories are quoted twice: as words of the script, and inside the `sh
+// -c` command it hands sudo. Run the script, then the command sudo got: each
+// directory reaches mkdir, and the daemon's environment, exactly as it was,
+// and nothing in it runs.
+func TestDaemonScripts_ValuesAreOneWord(t *testing.T) {
+	bash, shells := shqtest.Bash(t), shqtest.Shells(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "sudo", "nohup", "nvidia-cuda-mps-control")
+			sb.Env = []string{"CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY"}
+			pipe, log := "/tmp/mps/"+v+"/pipe", "/tmp/mps/"+v+"/log"
+			script := StartDaemonScript(1, pipe, log)
+			shqtest.Syntax(t, bash, script)
+			r := sb.Run(bash, script)
+			what := fmt.Sprintf("start %q", v)
+			inner := sudoCommand(r)
+			shqtest.Expect(t, what, r, script,
+				[]string{"sudo", "mkdir", "-p", pipe, log},
+				append([]string{"sudo", "sh", "-c"}, inner...))
+			if len(inner) != 1 {
+				t.Fatalf("%s: sudo sh -c got %q, want one command", what, inner)
+			}
+			for _, sh := range shells {
+				ir := sb.Run(sh, inner[0])
+				shqtest.Expect(t, sh+" "+what+" (sh -c)", ir, inner[0], []string{"nohup", "nvidia-cuda-mps-control", "-d"})
+				for _, c := range ir.Calls {
+					if c.Env["CUDA_VISIBLE_DEVICES"] != "1" || c.Env["CUDA_MPS_PIPE_DIRECTORY"] != pipe || c.Env["CUDA_MPS_LOG_DIRECTORY"] != log {
+						t.Errorf("%s %s: the daemon's environment is %q", sh, what, c.Env)
+					}
+				}
+			}
+
+			script = StopDaemonScript(pipe)
+			for _, sh := range shells {
+				shqtest.Syntax(t, sh, script)
+				r := sb.Run(sh, script)
+				inner := sudoCommand(r)
+				if len(r.Calls) != 1 || len(inner) != 1 || len(r.Pwned) > 0 {
+					t.Fatalf("%s stop %q: calls %v (ran a command from a value: %q), want one sudo sh -c", sh, v, r.Calls, r.Pwned)
+				}
+				ir := sb.Run(sh, inner[0])
+				shqtest.Expect(t, fmt.Sprintf("%s stop %q (sh -c)", sh, v), ir, inner[0], []string{"nvidia-cuda-mps-control"})
+				for _, c := range ir.Calls {
+					if c.Env["CUDA_MPS_PIPE_DIRECTORY"] != pipe {
+						t.Errorf("%s stop %q: the daemon's environment is %q", sh, v, c.Env)
+					}
+				}
+			}
+		})
+	}
+}
+
+// sudoCommand is the command a `sudo sh -c CMD` call in r got.
+func sudoCommand(r shqtest.Result) []string {
+	for _, c := range r.Find("sudo", "sh", "-c") {
+		return c.Args[2:]
+	}
+	return nil
 }

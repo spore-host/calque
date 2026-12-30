@@ -7,6 +7,7 @@ import (
 
 	"github.com/spore-host/calque/internal/ir"
 	"github.com/spore-host/calque/internal/leak"
+	"github.com/spore-host/calque/internal/shq"
 )
 
 // Volume plumbing (spec §3 "weights: Volume -> S3 prefix", §15 volume_cache.py).
@@ -97,15 +98,17 @@ func (v VolumeMount) SyncPair(bucket string) (uri, mountPath string) {
 // objects, so a warm cache is a near-no-op — that's the weight-cache reuse
 // semantic (§15), and it makes a "rebuild/re-download on no change" observably
 // cheap rather than a silent full re-fetch (§10). Weights are pulled from the
-// Volume's S3 prefix, NEVER from the image — image/volume separation.
+// Volume's S3 prefix, NEVER from the image — image/volume separation. The
+// mount path and the volume's URI are each one shell word (shq.Quote,
+// calque#279).
 func SyncCommands(bucket string, mounts []VolumeMount) []string {
 	var lines []string
 	for _, m := range mounts {
 		lines = append(lines,
-			fmt.Sprintf("mkdir -p %s", m.MountPath),
+			"mkdir -p "+shq.Quote(m.MountPath),
 			// --no-progress keeps the bootstrap log readable; sync is idempotent and
 			// only moves deltas (warm-cache reuse).
-			fmt.Sprintf("aws s3 sync --no-progress %s %s", m.URI(bucket), m.MountPath),
+			"aws s3 sync --no-progress "+shq.Quote(m.URI(bucket))+" "+shq.Quote(m.MountPath),
 		)
 	}
 	return lines
@@ -117,12 +120,13 @@ func SyncCommands(bucket string, mounts []VolumeMount) []string {
 // (or a later reader) sees them. Without this, calque's volume plumbing was
 // download-only — a mutated volume was lost on terminate. Like the download side it
 // uses `aws s3 sync` (deltas only), so committing an unchanged volume is a near-no-op.
+// Its words are quoted as SyncCommands' are.
 func CommitCommands(bucket string, mounts []VolumeMount) []string {
 	var lines []string
 	for _, m := range mounts {
 		lines = append(lines,
 			// Reverse direction: mount -> S3. Only changed objects move.
-			fmt.Sprintf("aws s3 sync --no-progress %s %s", m.MountPath, m.URI(bucket)),
+			"aws s3 sync --no-progress "+shq.Quote(m.MountPath)+" "+shq.Quote(m.URI(bucket)),
 		)
 	}
 	return lines

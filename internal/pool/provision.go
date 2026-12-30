@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/spore-host/calque/internal/calquetags"
 	"github.com/spore-host/calque/internal/lifecyclemark"
+	"github.com/spore-host/calque/internal/shq"
 	"github.com/spore-host/cohort"
 	"github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
@@ -88,11 +90,13 @@ const defaultVisibilityTimeout = 900
 // errors internally without exiting — a non-zero exit from `warmd pool`
 // means it exhausted its own retry budget, a genuinely terminal condition
 // for THIS worker, not one a shell-level restart should paper over).
+//
+// It is appended to the worker's user data, a shell script, so every
+// argument is one shell word (shq.Quote, calque#279). Go's %q is not shell
+// quoting: inside its double quotes the shell still expands $, ` and \.
 func buildWorkerBootstrapCommand(model, region, runnerPath, idleTimeout string, visibilityTimeout int) string {
-	return fmt.Sprintf(
-		"warmd pool --model %q --region %q --runner-path %q --idle-timeout %q --visibility-timeout %d",
-		model, region, runnerPath, idleTimeout, visibilityTimeout,
-	)
+	return shq.Join("warmd", "pool", "--model", model, "--region", region, "--runner-path", runnerPath,
+		"--idle-timeout", idleTimeout, "--visibility-timeout", strconv.Itoa(visibilityTimeout))
 }
 
 // CreateConfig is everything ProvisionWorkers needs to bring up one pool's

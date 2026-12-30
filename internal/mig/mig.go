@@ -15,6 +15,8 @@ package mig
 import (
 	"fmt"
 	"strings"
+
+	"github.com/spore-host/calque/internal/shq"
 )
 
 // Profile is one MIG GPU-instance profile a card supports, as reported by
@@ -151,12 +153,15 @@ func PickLayout(family string, minMemoryGiB float64) (Profile, int, error) {
 // subcommands require naming the specific GPU on a multi-GPU instance, and
 // even calque's single-GPU instances (g7.2xlarge, g7e.2xlarge) have exactly
 // one, so this is never ambiguous in calque's current instance-size scope.
+//
+// gpuID and the -cgi profile list are each one shell word (shq.Quote,
+// calque#279).
 func ProvisionScript(gpuID string, profile Profile, count int) string {
 	lines := []string{
 		"#!/bin/bash",
 		"set -euxo pipefail",
-		fmt.Sprintf("sudo nvidia-smi -i %s -mig 1", gpuID),
-		fmt.Sprintf("sudo nvidia-smi mig -i %s -cgi %s -C", gpuID, strings.Repeat(profile.Name+",", count-1)+profile.Name),
+		"sudo nvidia-smi -i " + shq.Quote(gpuID) + " -mig 1",
+		"sudo nvidia-smi mig -i " + shq.Quote(gpuID) + " -cgi " + shq.Quote(strings.Repeat(profile.Name+",", count-1)+profile.Name) + " -C",
 		"echo MIG_PROVISION_DONE",
 	}
 	return strings.Join(lines, "\n")
@@ -170,5 +175,5 @@ func ProvisionScript(gpuID string, profile Profile, count int) string {
 // a caller runs ProvisionScript, then this, then parses the output into
 // tenancy.Slice values.
 func SliceUUIDsScript(gpuID string) string {
-	return fmt.Sprintf("nvidia-smi -i %s -L | grep -oE 'MIG-[0-9a-f-]+'", gpuID)
+	return "nvidia-smi -i " + shq.Quote(gpuID) + " -L | grep -oE 'MIG-[0-9a-f-]+'"
 }

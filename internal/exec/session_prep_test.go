@@ -1,8 +1,13 @@
 package exec
 
 import (
+	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 // TestSessionPrepCompletionSignalling guards the fix for the prep-visibility bug
@@ -81,5 +86,50 @@ func TestTestRunCommandNoSamplesKeyOmitsUpload(t *testing.T) {
 	cmd := TestRunCommand("img", "/tmp/calque", "us-east-1", "buk", "x", "m.json", "", "log", "occ.json", "")
 	if strings.Contains(cmd, "calque_put /tmp/calque-occ.jsonl") {
 		t.Errorf("no samples key given, but the command still uploads a JSONL:\n%s", cmd)
+	}
+}
+
+// TestInstanceScripts_SessionValuesAreOneWord (calque#279): the session prep
+// script's worker dir, artifact URI and image, and the test run's image,
+// worker dir, region, manifest URI and model, each reach their command as
+// exactly the one argument they were, and nothing in them runs. The keys the
+// test run writes are hostile too. Run under bash, with stub commands.
+func TestInstanceScripts_SessionValuesAreOneWord(t *testing.T) {
+	bash := shqtest.Bash(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "aws", "mkdir", "chmod", "sudo", "python3")
+			wd := filepath.Join(sb.Root, "w", v)
+
+			// The prep's log and done marker are calque_put's (calque#277);
+			// without them the prep is its own lines only.
+			p := SessionPrep{BaseImage: v, Bucket: v, WorkerDir: wd, Region: v, RunID: v}
+			script := p.PrepCommand("sessions/" + v + "/artifacts") // #!/bin/bash, with pipefail: bash only
+			shqtest.Syntax(t, bash, script)
+			shqtest.Expect(t, fmt.Sprintf("prep/%q", v), sb.Run(bash, script), script,
+				[]string{"mkdir", "-p", wd},
+				[]string{"aws", "s3", "cp", "--recursive", "s3://" + v + "/sessions/" + v + "/artifacts/", wd + "/"},
+				[]string{"chmod", "+x", wd + "/warmd"},
+				[]string{"sudo", "docker", "pull", v})
+
+			rung := "sessions/" + v + "/rung-4"
+			script = TestRunCommand(v, wd, v, v, v, rung+"/manifest.json", v, rung+"/test.log", rung+"/occ.json", rung+"/occ.jsonl")
+			shqtest.Syntax(t, bash, script)
+			put := func(file, key string) []string {
+				return append([]string{"aws"}, taggedPut(v, key, sb.Tmp+"/"+file, v)...)
+			}
+			// The sampler runs in the background and is stopped with `kill
+			// -TERM $OCC`: ignoring TERM lets its stub record its argv first.
+			shqtest.Expect(t, fmt.Sprintf("test run/%q", v), sb.Run(bash, "trap '' TERM\n"+script), script,
+				[]string{"python3", wd + "/occupancy.py", "sample", "--interval", "1.0", "--out", sb.Tmp + "/calque-occ.jsonl"},
+				[]string{"sudo", "docker", "run", "--rm", "--gpus", "all", "-e", "AWS_REGION=" + v,
+					"-e", "HF_HOME=/root/.cache/huggingface", "-v", "/root/.cache/huggingface:/root/.cache/huggingface",
+					"-v", wd + ":" + wd, "-e", "CALQUE_MODEL=" + v, "--entrypoint", wd + "/warmd", v,
+					"run", "--manifest", "s3://" + v + "/" + rung + "/manifest.json"},
+				put("calque-occ.json", rung+"/occ.json"),
+				put("calque-occ.jsonl", rung+"/occ.jsonl"),
+				put("calque-test.log", rung+"/test.log"))
+		})
 	}
 }

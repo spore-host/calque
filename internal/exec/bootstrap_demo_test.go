@@ -1,8 +1,14 @@
 package exec
 
 import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 func TestBootstrapCommandShape(t *testing.T) {
@@ -29,7 +35,7 @@ func TestBootstrapCommandHostModeNoDepsStillProvisionsUv(t *testing.T) {
 		"curl -LsSf https://astral.sh/uv/install.sh",
 		"uv python install 3.12",
 		"uv venv --python 3.12",
-		`export PATH="/opt/calque/.venv/bin:$PATH"`,
+		`export PATH=/opt/calque/.venv/bin:"$PATH"`,
 	} {
 		if !strings.Contains(cmd, w) {
 			t.Errorf("no-deps host-mode command should still provision a uv-managed venv (calque#148, widened — never depend on the AMI's distro package manager for Python); missing %q in:\n%s", w, cmd)
@@ -43,7 +49,7 @@ func TestBootstrapCommandHostModeNoDepsStillProvisionsUv(t *testing.T) {
 	// the "no real --pip packages supplied" case has a real Python
 	// package to install, since a real script's body routinely
 	// references modal.Secret/modal.Volume/etc. directly.
-	if !strings.Contains(cmd, `uv pip install --python /opt/calque/.venv/bin/python3 "modal"`) {
+	if !strings.Contains(cmd, "uv pip install --python /opt/calque/.venv/bin/python3 modal\n") {
 		t.Errorf("no-deps host-mode command must still install \"modal\" itself (calque#200); got:\n%s", cmd)
 	}
 	if strings.Contains(cmd, "command -v git") {
@@ -70,7 +76,6 @@ func TestBootstrapCommandHostModeWithPipInstallsUvAndPackages(t *testing.T) {
 		"curl -LsSf https://astral.sh/uv/install.sh",
 		"uv python install 3.11",
 		"uv venv --python 3.11 /tmp/calque/.venv",
-		`"xarray"`, `"h5netcdf"`,
 		"uv pip install --python /tmp/calque/.venv/bin/python3",
 	} {
 		if !strings.Contains(cmd, w) {
@@ -86,8 +91,9 @@ func TestBootstrapCommandHostModeWithPipInstallsUvAndPackages(t *testing.T) {
 	}
 	// calque#200: "modal" is always merged in alongside real --pip
 	// packages, deduped/sorted (matching uvPythonArgv's exact discipline).
-	if !strings.Contains(cmd, `"h5netcdf" "modal" "xarray"`) {
-		t.Errorf(`expected the deduped/sorted package list "h5netcdf" "modal" "xarray" in:%s`, cmd)
+	// Plain names are shell words as they are (calque#279).
+	if !strings.Contains(cmd, "/tmp/calque/.venv/bin/python3 h5netcdf modal xarray\n") {
+		t.Errorf(`expected the deduped/sorted package list h5netcdf modal xarray in:%s`, cmd)
 	}
 }
 
@@ -102,8 +108,8 @@ func TestBootstrapCommandHostModeModalNotDuplicatedIfExplicitlyRequested(t *test
 		PipPackages: []string{"modal", "xarray"},
 	}
 	cmd := c.Command()
-	if strings.Count(cmd, `"modal"`) != 1 {
-		t.Errorf(`expected exactly one "modal" entry, got %d in:%s`, strings.Count(cmd, `"modal"`), cmd)
+	if !strings.Contains(cmd, "/tmp/calque/.venv/bin/python3 modal xarray\n") {
+		t.Errorf(`expected exactly one modal entry (modal xarray) in:%s`, cmd)
 	}
 }
 
@@ -149,14 +155,14 @@ func TestBootstrapCommandStagesFilesBeforeWarmdRuns(t *testing.T) {
 	}
 	cmd := c.Command()
 	for _, w := range []string{
-		`sudo mkdir -p "/app/scripts"`,
-		`sudo curl -LsSf "https://example.com/generate_config.py" -o "/app/scripts/generate_config.py"`,
+		`sudo mkdir -p /app/scripts`,
+		`sudo curl -LsSf https://example.com/generate_config.py -o /app/scripts/generate_config.py`,
 	} {
 		if !strings.Contains(cmd, w) {
 			t.Errorf("missing %q in:\n%s", w, cmd)
 		}
 	}
-	if strings.Index(cmd, "curl -LsSf \"https://example.com") > strings.Index(cmd, "AWS_REGION=") {
+	if strings.Index(cmd, "curl -LsSf https://example.com") > strings.Index(cmd, "AWS_REGION=") {
 		t.Errorf("staged file download must happen BEFORE warmd runs; got:\n%s", cmd)
 	}
 }
@@ -436,5 +442,96 @@ func TestBootstrapCommandSplicesBothCloudBucketMountAndNFSMountLines(t *testing.
 	nfsMountIdx := strings.Index(cmd, "mount -t nfs4")
 	if syncIdx >= s3MountIdx || s3MountIdx >= runIdx || syncIdx >= nfsMountIdx || nfsMountIdx >= runIdx {
 		t.Errorf("both mount kinds must land after artifact-sync and before docker-run; got:\n%s", cmd)
+	}
+}
+
+// TestInstanceScripts_BootstrapValuesAreOneWord (calque#279): every value
+// Command() interpolates reaches its command as exactly the one argument it
+// was, and nothing in it runs, whatever it holds: the worker dir, the
+// artifact and manifest URIs, the region, the Python version and packages,
+// the image or ECR ref and registry host, the build tag, the model, the
+// --entrypoint and -v mount, and each staged file's URL and destination.
+// Run under bash, with every command a stub that records its argv; the
+// worker dir is a real directory, so host mode's warmd runs.
+func TestInstanceScripts_BootstrapValuesAreOneWord(t *testing.T) {
+	bash := shqtest.Bash(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			bootstrapValuesAreOneWord(t, bash, v)
+		})
+	}
+}
+
+// bootstrapValuesAreOneWord runs Command() with v in every field, in each
+// mode: a plain pull, an ECR pull (login first), an on-instance build, and
+// host mode.
+func bootstrapValuesAreOneWord(t *testing.T, bash, v string) {
+	sb := shqtest.New(t, "aws", "mkdir", "chmod", "sudo", "uv", "git")
+	sb.Env = []string{"AWS_REGION", "PATH"}
+	wd := filepath.Join(sb.Root, "w", v)
+	sb.Stub(wd + "/warmd")
+	ecr := "123456789012.dkr.ecr.us-west-2.amazonaws.com" + v + "/repo:" + v
+	url, dest := "https://example.com/"+v, "/app/"+v+"/f.py"
+	manifest := "s3://" + v + "/runs/" + v + "/manifest.json"
+	for _, mode := range []string{"pull", "ecr", "build", "host"} {
+		c := BootstrapConfig{
+			BaseImage: v, Bucket: v, ArtifactPrefix: "runs/" + v + "/art", ManifestKey: "runs/" + v + "/manifest.json",
+			WorkerDir: wd, Region: v, LogKey: "runs/" + v + "/bootstrap.log", ModelEnv: v, RunID: v,
+			StageFiles: map[string]string{url: dest},
+		}
+		image := v
+		switch mode {
+		case "ecr":
+			c.RegistryRef, image = ecr, ecr
+		case "build":
+			c.RegistryRef, c.BuildDockerfile, c.BuildTag = ecr, true, v
+		case "host":
+			c.HostMode, c.PythonVersion, c.PipPackages = true, v, []string{v}
+		}
+		script := c.Command() // #!/bin/bash, with pipefail: bash only
+		shqtest.Syntax(t, bash, script)
+		want := [][]string{
+			{"mkdir", "-p", wd},
+			{"aws", "s3", "cp", "--recursive", "s3://" + v + "/runs/" + v + "/art/", wd + "/"},
+			{"chmod", "+x", wd + "/warmd"},
+			{"sudo", "mkdir", "-p", filepath.Dir(dest)},
+			{"sudo", "curl", "-LsSf", url, "-o", dest},
+			append([]string{"aws"}, taggedPut(v, c.LogKey, sb.Tmp+"/calque-bootstrap.log", v)...),
+		}
+		if c.RegistryRef != "" {
+			want = append(want,
+				[]string{"aws", "ecr", "get-login-password", "--region", "us-west-2"},
+				[]string{"sudo", "docker", "login", "--username", "AWS", "--password-stdin", strings.SplitN(ecr, "/", 2)[0]})
+		}
+		switch mode {
+		case "pull", "ecr":
+			want = append(want, []string{"sudo", "docker", "pull", image})
+		case "build":
+			want = append(want, []string{"sudo", "docker", "build", "-t", v, "-f", wd + "/Dockerfile", wd})
+		case "host":
+			pkgs := []string{"modal", v}
+			sort.Strings(pkgs)
+			want = append(want,
+				[]string{"uv", "python", "install", v},
+				[]string{"uv", "venv", "--python", v, wd + "/.venv"},
+				append([]string{"uv", "pip", "install", "--python", wd + "/.venv/bin/python3"}, pkgs...),
+				[]string{"warmd", "run", "--manifest", manifest})
+		}
+		if !c.HostMode {
+			want = append(want, []string{"sudo", "docker", "run", "--rm", "--gpus", "all", "-e", "AWS_REGION=" + v,
+				"-e", "HF_HOME=/root/.cache/huggingface", "-v", "/root/.cache/huggingface:/root/.cache/huggingface",
+				"-v", wd + ":" + wd, "-e", "CALQUE_MODEL=" + v, "--entrypoint", wd + "/warmd", image, "run", "--manifest", manifest})
+		}
+		what := fmt.Sprintf("%s/%q", mode, v)
+		r := sb.Run(bash, script)
+		shqtest.Expect(t, what, r, script, want...)
+		// Host mode: AWS_REGION=... stays an assignment, and the venv's bin
+		// is prepended to the instance's own $PATH, expanded there.
+		for _, w := range r.Find("warmd") {
+			if w.Env["AWS_REGION"] != v || !strings.HasPrefix(w.Env["PATH"], wd+"/.venv/bin:"+sb.Root+"/home/.local/bin:") {
+				t.Errorf("%s: warmd ran with AWS_REGION=%q PATH=%q", what, w.Env["AWS_REGION"], w.Env["PATH"])
+			}
+		}
 	}
 }

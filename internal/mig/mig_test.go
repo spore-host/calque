@@ -2,8 +2,12 @@ package mig
 
 import (
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/spore-host/calque/internal/shq/shqtest"
 )
 
 // TestProfilesForKnownFamilies proves the catalog matches the live hardware
@@ -132,5 +136,35 @@ func TestSliceUUIDsScriptTargetsGivenGPU(t *testing.T) {
 	}
 	if !strings.Contains(script, "MIG-") {
 		t.Errorf("script does not filter for MIG UUID pattern:\n%s", script)
+	}
+}
+
+// TestScripts_ValuesAreOneWord (calque#279): the GPU id and the profile name
+// reach nvidia-smi as exactly the one argument they were, and nothing in them
+// runs. ProvisionScript sets pipefail, so it runs under bash; the
+// SliceUUIDsScript pipeline under bash and dash.
+func TestScripts_ValuesAreOneWord(t *testing.T) {
+	bash, shells := shqtest.Bash(t), shqtest.Shells(t)
+	for i, v := range shqtest.Values {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			sb := shqtest.New(t, "sudo", "nvidia-smi")
+			script := ProvisionScript(v, Profile{Name: v}, 2)
+			shqtest.Syntax(t, bash, script)
+			shqtest.Expect(t, fmt.Sprintf("provision %q", v), sb.Run(bash, script), script,
+				[]string{"sudo", "nvidia-smi", "-i", v, "-mig", "1"},
+				[]string{"sudo", "nvidia-smi", "mig", "-i", v, "-cgi", v + "," + v, "-C"})
+
+			// The stub prints no MIG- line, so grep fails the pipeline:
+			// only the call and that nothing ran are checked.
+			script = SliceUUIDsScript(v)
+			for _, sh := range shells {
+				shqtest.Syntax(t, sh, script)
+				r := sb.Run(sh, script)
+				if len(r.Pwned) > 0 || len(r.Calls) != 1 || !r.Has("nvidia-smi", "-i", v, "-L") {
+					t.Errorf("%s %q: ran a command from a value: %q; calls %v\n%s", sh, v, r.Pwned, r.Calls, script)
+				}
+			}
+		})
 	}
 }

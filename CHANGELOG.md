@@ -34,6 +34,23 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ### Fixed
 
+- **The scripts calque runs on an instance quote every value they
+  interpolate** (#279). The bootstrap, `ramp`'s session prep and test
+  runs, `ami bake`, the pool and fleet workers' user data, and the
+  CloudBucketMount, NetworkFileSystem, Volume, MIG and MPS lines now pass
+  each value as one shell word, wherever it came from: bucket names, keys
+  and URIs, worker dirs, regions, images and registry hosts, build tags,
+  models, Python versions and packages, staged files, and the mount paths,
+  buckets and prefixes your script names. A value with spaces, quotes,
+  `$`, backticks, `;` or a newline reaches its command as written, and
+  nothing in it runs. Several of these used Go's `%q`, whose double quotes
+  still let the shell expand `$( )` and backticks. `$PATH` and `$HOME`
+  stay outside the quotes, to be expanded on the instance. The Dockerfile's
+  `pip_install`, `apt_install` and `--pip` packages are quoted the same
+  way, so a spec like `torch>=2.4` is no longer read as a redirect; a chain
+  with such a spec renders a different Dockerfile, and digest, once. Plain
+  values are unchanged, so most scripts read as before.
+
 - **A queue calque cannot reach is no longer counted as deleted** (#281).
   SQS answers a queue its caller may not reach as one that does not exist.
   `calque teardown`'s re-check, `calque pool delete` and fleet cleanup took

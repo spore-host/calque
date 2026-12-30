@@ -40,6 +40,9 @@ type SessionPrep struct {
 //
 // calque#234: the log and the marker are written with calque_put
 // (S3PutFuncDef), tagged as calque's Go writes are; `aws s3 cp` cannot tag.
+//
+// The worker dir, the artifact URI and the image are each one shell word
+// (ShellQuote), wherever they came from (calque#279).
 func (p SessionPrep) PrepCommand(artifactPrefix string) string {
 	wd := p.WorkerDir
 	if wd == "" {
@@ -65,11 +68,11 @@ func (p SessionPrep) PrepCommand(artifactPrefix string) string {
 	lines = append(lines,
 		"set -euxo pipefail",
 		"command -v aws >/dev/null || (sudo apt-get update && sudo apt-get install -y awscli)",
-		fmt.Sprintf("mkdir -p %s", wd),
-		fmt.Sprintf("aws s3 cp --recursive %s/ %s/", art, wd),
-		fmt.Sprintf("chmod +x %s/warmd", wd),
+		"mkdir -p "+ShellQuote(wd),
+		"aws s3 cp --recursive "+ShellQuote(art+"/")+" "+ShellQuote(wd+"/"),
+		"chmod +x "+ShellQuote(wd+"/warmd"),
 		// Pull the image ONCE now, so every subsequent SSM-driven test starts fast.
-		fmt.Sprintf("sudo docker pull %s", p.BaseImage),
+		"sudo docker pull "+ShellQuote(p.BaseImage),
 		"echo CALQUE_PREP_DONE",
 	)
 	if p.DoneKey != "" {
@@ -98,6 +101,9 @@ func (p SessionPrep) PrepCommand(artifactPrefix string) string {
 // calque#234: the test log and the occupancy files are written with
 // calque_put (S3PutFuncDef), tagged with runID as calque's Go writes are;
 // `aws s3 cp` cannot tag.
+//
+// The image, worker dir, region, manifest URI and model are each one shell
+// word (ShellQuote), wherever they came from (calque#279).
 func TestRunCommand(baseImage, workerDir, region, bucket, runID, manifestKey, modelEnv, logKey, occKey, occSamplesKey string) string {
 	wd := workerDir
 	if wd == "" {
@@ -106,14 +112,14 @@ func TestRunCommand(baseImage, workerDir, region, bucket, runID, manifestKey, mo
 	manifest := fmt.Sprintf("s3://%s/%s", bucket, manifestKey)
 	docker := []string{
 		"sudo docker run --rm --gpus all",
-		fmt.Sprintf("-e AWS_REGION=%s", region),
+		"-e AWS_REGION=" + ShellQuote(region),
 		"-e HF_HOME=/root/.cache/huggingface -v /root/.cache/huggingface:/root/.cache/huggingface",
-		fmt.Sprintf("-v %s:%s", wd, wd),
+		"-v " + ShellQuote(wd+":"+wd),
 	}
 	if modelEnv != "" {
-		docker = append(docker, fmt.Sprintf("-e CALQUE_MODEL=%s", modelEnv))
+		docker = append(docker, "-e CALQUE_MODEL="+ShellQuote(modelEnv))
 	}
-	docker = append(docker, "--entrypoint "+wd+"/warmd", baseImage, "run --manifest "+manifest)
+	docker = append(docker, "--entrypoint "+ShellQuote(wd+"/warmd"), ShellQuote(baseImage), "run --manifest "+ShellQuote(manifest))
 
 	lines := []string{
 		"#!/bin/bash",
@@ -128,7 +134,7 @@ func TestRunCommand(baseImage, workerDir, region, bucket, runID, manifestKey, mo
 		// true DCGM SM-activity. Start it in the background, run the container, then
 		// SIGTERM the sampler and upload its JSON summary to S3.
 		lines = append(lines,
-			fmt.Sprintf("python3 %s/occupancy.py sample --interval 1.0 --out /tmp/calque-occ.jsonl > /tmp/calque-occ.json 2>/dev/null & OCC=$!", wd),
+			"python3 "+ShellQuote(wd+"/occupancy.py")+" sample --interval 1.0 --out /tmp/calque-occ.jsonl > /tmp/calque-occ.json 2>/dev/null & OCC=$!",
 		)
 		lines = append(lines, "set +e", strings.Join(docker, " "), "RC=$?", "set -e")
 		lines = append(lines,

@@ -34,6 +34,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/spore-host/calque/internal/shq"
 )
 
 // RequireOptIn is the gate every MPS-enabling code path must check before
@@ -182,15 +184,17 @@ func (c *Coordinator) NotifyCrash(crashed ClientID) {
 // indexing — distinct from mig.ProvisionScript's PCI-bus-ID addressing,
 // because MPS's own tooling (nvidia-cuda-mps-control) is invoked via
 // CUDA_VISIBLE_DEVICES, not nvidia-smi's -i flag.
+//
+// pipeDir and logDir are each one shell word (shq.Quote, calque#279), in the
+// script and again inside the `sh -c` command it hands sudo.
 func StartDaemonScript(gpuIndex int, pipeDir, logDir string) string {
+	daemon := fmt.Sprintf("export CUDA_VISIBLE_DEVICES=%d CUDA_MPS_PIPE_DIRECTORY=%s CUDA_MPS_LOG_DIRECTORY=%s && nohup nvidia-cuda-mps-control -d",
+		gpuIndex, shq.Quote(pipeDir), shq.Quote(logDir))
 	lines := []string{
 		"#!/bin/bash",
 		"set -euxo pipefail",
-		fmt.Sprintf("sudo mkdir -p %s %s", pipeDir, logDir),
-		fmt.Sprintf(
-			"sudo sh -c 'export CUDA_VISIBLE_DEVICES=%d CUDA_MPS_PIPE_DIRECTORY=%s CUDA_MPS_LOG_DIRECTORY=%s && nohup nvidia-cuda-mps-control -d'",
-			gpuIndex, pipeDir, logDir,
-		),
+		"sudo mkdir -p " + shq.Join(pipeDir, logDir),
+		"sudo sh -c " + shq.Quote(daemon),
 		"echo MPS_DAEMON_STARTED",
 	}
 	return strings.Join(lines, "\n")
@@ -200,9 +204,9 @@ func StartDaemonScript(gpuIndex int, pipeDir, logDir string) string {
 // daemon at pipeDir — the counterpart to StartDaemonScript, used both for
 // planned teardown and as the "restart everyone" mechanism a Coordinator's
 // RestartFunc would invoke (stop, then a fresh StartDaemonScript run) under
-// the Conservative policy.
+// the Conservative policy. pipeDir is quoted as in StartDaemonScript.
 func StopDaemonScript(pipeDir string) string {
-	return fmt.Sprintf("sudo sh -c 'export CUDA_MPS_PIPE_DIRECTORY=%s && echo quit | nvidia-cuda-mps-control'", pipeDir)
+	return "sudo sh -c " + shq.Quote("export CUDA_MPS_PIPE_DIRECTORY="+shq.Quote(pipeDir)+" && echo quit | nvidia-cuda-mps-control")
 }
 
 // ClientEnv is the environment a warmd+runner pair needs to bind to a
