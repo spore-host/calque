@@ -9,6 +9,8 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-30
+
 ### Changed
 
 - **The last mile also finishes a teardown that left `calque-nfs-sg`**
