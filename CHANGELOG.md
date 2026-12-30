@@ -9,6 +9,8 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
 ### Changed
 
 - **`github.com/spore-host/spawn` v0.161.0 → v0.186.0** (#264), with
