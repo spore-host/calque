@@ -244,9 +244,13 @@ const nfsSecurityGroupName = calquefootprint.NFSSecurityGroupName
 //
 // calque#227: the group is tagged at create (NFSSecurityGroupTags:
 // spore-host:managed-by=calque, scope vpc:<vpc-id>, calque:managed=true). A
-// group found instead of created, e.g. one an older calque made untagged, has
-// its tags brought up to date with CreateTags; failing that is a warning,
-// since the group still works.
+// group found instead of created is used only if it is tagged
+// spore-host:managed-by=calque (calque#230, calque#266): one that names
+// another tool, or none (such as one an older calque made untagged, no longer
+// adopted by its name), is refused with a *calquetags.NotCalquesError naming
+// it, and nothing is written to it. A group of calque's has its tags brought
+// up to date with CreateTags; failing that is a warning, since the group
+// still works.
 //
 // calque#252: cfg is the account's AWS config. The group's EC2 calls are
 // made with it, after calque's lifecycle lease is marked with it
@@ -259,8 +263,7 @@ func EnsureNFSSecurityGroup(ctx context.Context, cfg aws.Config, vpcID string) (
 	ec2Client := ec2.NewFromConfig(cfg)
 	want := NFSSecurityGroupTags(vpcID, time.Now())
 	if sg, err := findNFSSecurityGroup(ctx, ec2Client, vpcID); err == nil && sg.id != "" {
-		convergeSGTags(ctx, ec2Client, sg, want)
-		return sg.id, nil
+		return useFoundNFSSecurityGroup(ctx, ec2Client, sg, want)
 	}
 
 	desc := "calque NFS/EFS ingress (calque#91 Workstream B)"
@@ -278,8 +281,7 @@ func EnsureNFSSecurityGroup(ctx context.Context, cfg aws.Config, vpcID string) (
 			if ferr != nil {
 				return "", ferr
 			}
-			convergeSGTags(ctx, ec2Client, sg, want)
-			return sg.id, nil
+			return useFoundNFSSecurityGroup(ctx, ec2Client, sg, want)
 		}
 		return "", fmt.Errorf("create NFS security group: %w", err)
 	}
@@ -352,8 +354,20 @@ func findNFSSecurityGroup(ctx context.Context, ec2Client *ec2.Client, vpcID stri
 	return nfsSecurityGroup{id: *g.GroupId, tags: ec2tags.ToMap(g.Tags)}, nil
 }
 
-// convergeSGTags adds whatever of want an existing group lacks (see
-// calquetags.Converge). Best-effort: a failure is warned about, not returned.
+// useFoundNFSSecurityGroup returns the ID of a calque-nfs-sg that was found
+// rather than created, once its tags show it is calque's, and brings its
+// tags up to date. A group that is not calque's is refused, unchanged.
+func useFoundNFSSecurityGroup(ctx context.Context, ec2Client *ec2.Client, sg nfsSecurityGroup, want map[string]string) (string, error) {
+	if err := calquetags.CheckOwned(calquetags.KindSecurityGroup, nfsSecurityGroupName, sg.id, sg.tags); err != nil {
+		return "", fmt.Errorf("ensure NFS security group: %w", err)
+	}
+	convergeSGTags(ctx, ec2Client, sg, want)
+	return sg.id, nil
+}
+
+// convergeSGTags adds whatever of want an existing group of calque's lacks
+// (see calquetags.Converge). Best-effort: a failure is warned about, not
+// returned.
 func convergeSGTags(ctx context.Context, ec2Client *ec2.Client, sg nfsSecurityGroup, want map[string]string) {
 	add := calquetags.Converge(sg.tags, want)
 	if len(add) == 0 {

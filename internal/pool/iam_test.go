@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"sort"
@@ -38,7 +39,9 @@ type fakeIAM struct {
 	// ConcurrentModification before one succeeds.
 	conflicts int
 	// roleTags/profileTags are the roles' and instance profiles' tags
-	// (calque#227). Every role and profile is taken to exist.
+	// (calque#227). A role or profile exists once it has an entry, seeded
+	// by a test or created by fakeProfiles (calque#230: an existing one is
+	// read for its owner before it is used).
 	roleTags, profileTags map[string]map[string]string
 }
 
@@ -52,14 +55,35 @@ func newFakeIAM() *fakeIAM {
 func (f *fakeIAM) GetRole(_ context.Context, in *iam.GetRoleInput, _ ...func(*iam.Options)) (*iam.GetRoleOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return &iam.GetRoleOutput{Role: &iamtypes.Role{RoleName: in.RoleName, Tags: iamTagList(f.roleTags[awssdk.ToString(in.RoleName)])}}, nil
+	t, ok := f.roleTags[awssdk.ToString(in.RoleName)]
+	if !ok {
+		return nil, &iamtypes.NoSuchEntityException{Message: awssdk.String("role " + awssdk.ToString(in.RoleName))}
+	}
+	return &iam.GetRoleOutput{Role: &iamtypes.Role{RoleName: in.RoleName, Tags: iamTagList(t)}}, nil
 }
 
 func (f *fakeIAM) GetInstanceProfile(_ context.Context, in *iam.GetInstanceProfileInput, _ ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	name := awssdk.ToString(in.InstanceProfileName)
-	return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{InstanceProfileName: in.InstanceProfileName, Tags: iamTagList(f.profileTags[name])}}, nil
+	t, ok := f.profileTags[name]
+	if !ok {
+		return nil, &iamtypes.NoSuchEntityException{Message: awssdk.String("instance profile " + name)}
+	}
+	return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{InstanceProfileName: in.InstanceProfileName, Tags: iamTagList(t)}}, nil
+}
+
+// createIfMissing is spawn's create: a role or profile that does not exist
+// is created tagged t (IAMRoleConfig.Tags, applied only at create).
+func (f *fakeIAM) createIfMissing(name string, t map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.roleTags[name]; !ok {
+		f.roleTags[name] = maps.Clone(t)
+	}
+	if _, ok := f.profileTags[name]; !ok {
+		f.profileTags[name] = maps.Clone(t)
+	}
 }
 
 func (f *fakeIAM) TagRole(_ context.Context, in *iam.TagRoleInput, _ ...func(*iam.Options)) (*iam.TagRoleOutput, error) {
@@ -231,6 +255,7 @@ func (p *fakeProfiles) CreateOrGetInstanceProfile(ctx context.Context, cfg spawn
 	p.mu.Lock()
 	p.calls = append(p.calls, cfg)
 	p.mu.Unlock()
+	p.iam.createIfMissing(cfg.RoleName, cfg.Tags)
 	if cfg.InlinePolicyJSON != "" {
 		if _, err := p.iam.PutRolePolicy(ctx, &iam.PutRolePolicyInput{
 			RoleName: awssdk.String(cfg.RoleName), PolicyName: awssdk.String(legacySharedPolicyName),

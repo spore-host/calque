@@ -150,8 +150,15 @@ func TestInventoryFromAccount(t *testing.T) {
 	wantClass(t, find(t, fp, TypeRole, realRun), footprint.ClassLitter, true)
 	wantClass(t, find(t, fp, TypeImage, "ami-0123"), footprint.ClassUserData, false)
 	wantClass(t, find(t, fp, TypeObject, "runs/r1/artifacts/warmd"), footprint.ClassLitter, true)
-	if r := find(t, fp, TypeRole, legacyRun); r.Ownership != footprint.OwnershipLegacyName || r.Deletable {
-		t.Errorf("legacy role: %s deletable %v", r.Ownership, r.Deletable)
+	// A role with calque's name and only spawn's legacy tags is not
+	// calque's (calque#230): not reported, but named in a warning.
+	for _, r := range fp.Report.Resources {
+		if r.Name == legacyRun {
+			t.Errorf("legacy %s %s reported (%s, deletable %v); a name alone is not calque's", r.Type, r.Name, r.Ownership, r.Deletable)
+		}
+	}
+	if w := strings.Join(fp.Report.Warnings, "\n"); !strings.Contains(w, TypeRole+" "+legacyRun+" (no spore-host:managed-by)") {
+		t.Errorf("no warning naming the legacy role: %v", fp.Report.Warnings)
 	}
 	if r := find(t, fp, TypeRole, serviceRun); r.Deletable {
 		t.Errorf("role=service role is deletable")
@@ -270,14 +277,27 @@ func TestReapInDependencyOrder(t *testing.T) {
 		}
 	}
 
-	// The legacy and service roles, and their profiles, are kept by the
-	// guard (a role behind a kept profile is skipped).
-	for _, role := range []string{legacyRun, serviceRun} {
-		if got := outcome(t, res, TypeInstanceProfile, role).Outcome; got != footprint.OutcomeKept || !a.HasProfile(role) {
-			t.Errorf("profile %s: %s", role, got)
+	// The service role and its profile are kept by the guard (a role
+	// behind a kept profile is skipped).
+	if got := outcome(t, res, TypeInstanceProfile, serviceRun).Outcome; got != footprint.OutcomeKept || !a.HasProfile(serviceRun) {
+		t.Errorf("profile %s: %s", serviceRun, got)
+	}
+	if got := outcome(t, res, TypeRole, serviceRun).Outcome; (got != footprint.OutcomeKept && got != footprint.OutcomeSkipped) || !a.HasRole(serviceRun) {
+		t.Errorf("role %s: %s", serviceRun, got)
+	}
+	// The legacy role, with calque's name but not calque's tag, is not in
+	// the plan at all (calque#230): no action, and nothing touched it.
+	for _, act := range res.Actions {
+		if act.Name == legacyRun {
+			t.Errorf("an action for legacy %s %s: %s", act.Type, act.Name, act.Outcome)
 		}
-		if got := outcome(t, res, TypeRole, role).Outcome; (got != footprint.OutcomeKept && got != footprint.OutcomeSkipped) || !a.HasRole(role) {
-			t.Errorf("role %s: %s", role, got)
+	}
+	if !a.HasRole(legacyRun) || !a.HasProfile(legacyRun) || len(a.InlinePolicies(legacyRun)) != 2 {
+		t.Errorf("legacy role: role %v profile %v inline %v; want all untouched", a.HasRole(legacyRun), a.HasProfile(legacyRun), a.InlinePolicies(legacyRun))
+	}
+	for _, op := range ops {
+		if strings.Contains(op, legacyRun) {
+			t.Errorf("a call on the legacy role: %q", op)
 		}
 	}
 

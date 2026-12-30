@@ -16,6 +16,7 @@ import (
 	"github.com/spore-host/calque/internal/calquetags"
 	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/calque/pkg/calquefootprint"
+	"github.com/spore-host/libs/tags"
 	"github.com/spore-host/spawn/pkg/taskpool"
 )
 
@@ -25,8 +26,8 @@ import (
 // (spawn's fungible, short-lived CPU tasks have no heartbeat need). A real
 // *sqs.Client satisfies both this and taskpool.SQSAPI unchanged.
 //
-// ListQueueTags and TagQueue (calque#227) bring an existing queue's tags up
-// to date; see createTaggedQueue.
+// ListQueueTags and TagQueue (calque#227) check that an existing queue is
+// calque's and bring its tags up to date; see createTaggedQueue.
 type SQSAPI interface {
 	taskpool.SQSAPI
 	ChangeMessageVisibility(ctx context.Context, in *sqs.ChangeMessageVisibilityInput, opts ...func(*sqs.Options)) (*sqs.ChangeMessageVisibilityOutput, error)
@@ -117,18 +118,32 @@ func RunQueueTags(runID string, now time.Time) map[string]string {
 // (lifecyclemark.Mark), and creates nothing if a teardown is running, since
 // that teardown may delete the queue.
 //
+// calque#230, calque#266: a queue that already exists under the name is
+// used only if it is tagged spore-host:managed-by=calque. It is looked up
+// (GetQueueUrl) and its tags read (ListQueueTags) before CreateQueue, and one
+// that names another tool, or none (such as one an older calque made
+// untagged, no longer adopted by its name), is refused with a
+// *calquetags.NotCalquesError naming it; nothing is written to it. CreateQueue
+// does not say whether it created the queue or returned an existing one, so
+// this lookup is how calque tells: a queue it did not find is created by the
+// CreateQueue that follows, tagged as calque's. A queue whose tags cannot be
+// read is refused too, since calque cannot tell whose it is.
+//
 // CreateQueue on an existing name returns that queue without applying the
-// tags it was given, so a queue an older calque created stays untagged by
-// it. (SQS documents only attributes as having to match an existing
-// queue's. In case tags count too, a QueueAlreadyExists on a tagged create is
-// retried once untagged; if that fails as well, the attributes really differ
-// and the error is returned.) The queue's tags are therefore read back and
-// anything missing or wrong is added with TagQueue (calquetags.Converge,
-// which also keeps the queue's first spore-host:created). That costs one ListQueueTags per create
-// and, for a queue already tagged, nothing else. Failing to read or write
-// tags is a warning: the queue works either way.
+// tags it was given. (SQS documents only attributes as having to match an
+// existing queue's. In case tags count too, a QueueAlreadyExists on a tagged
+// create is retried once untagged; if that fails as well, the attributes
+// really differ and the error is returned.) The queue's tags are therefore
+// read back and anything of calque's set it lacks is added with TagQueue
+// (calquetags.Converge, which also keeps the queue's first
+// spore-host:created). That costs one ListQueueTags per create and, for a
+// queue already tagged, nothing else. Failing to read or write tags then is a
+// warning: the queue works either way.
 func createTaggedQueue(ctx context.Context, cfg aws.Config, client SQSAPI, name string, attrs, want map[string]string) (*SQSQueue, error) {
 	if err := lifecyclemark.Mark(ctx, cfg); err != nil { // before the queue (calque#252)
+		return nil, fmt.Errorf("create queue %s: %w", name, err)
+	}
+	if err := checkExistingQueue(ctx, client, name); err != nil {
 		return nil, fmt.Errorf("create queue %s: %w", name, err)
 	}
 	in := &sqs.CreateQueueInput{QueueName: aws.String(name), Attributes: attrs, Tags: maps.Clone(want)}
@@ -151,25 +166,58 @@ func createTaggedQueue(ctx context.Context, cfg aws.Config, client SQSAPI, name 
 		return nil, fmt.Errorf("create queue %s: %w", name, err)
 	}
 	url := aws.ToString(out.QueueUrl)
-	convergeQueueTags(ctx, client, name, url, want)
+	if err := convergeQueueTags(ctx, client, name, url, want); err != nil {
+		return nil, fmt.Errorf("create queue %s: %w", name, err)
+	}
 	return &SQSQueue{client: client, url: url}, nil
 }
 
-func convergeQueueTags(ctx context.Context, client SQSAPI, name, url string, want map[string]string) {
+// checkExistingQueue refuses the queue name if it exists and is not tagged
+// spore-host:managed-by=calque (calquetags.CheckOwned), or if it exists and
+// its tags cannot be read. A queue that does not exist is fine: calque is
+// about to create it.
+func checkExistingQueue(ctx context.Context, client SQSAPI, name string) error {
+	got, err := client.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(name)})
+	if isNonExistentQueue(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("look up an existing queue %s to check it is calque's: %w", name, err)
+	}
+	url := aws.ToString(got.QueueUrl)
+	have, err := client.ListQueueTags(ctx, &sqs.ListQueueTagsInput{QueueUrl: aws.String(url)})
+	if err != nil {
+		return fmt.Errorf("read the tags of the existing queue %s to check it is calque's (needs sqs:ListQueueTags): %w", name, err)
+	}
+	return calquetags.CheckOwned(calquetags.KindQueue, name, url, have.Tags)
+}
+
+// convergeQueueTags adds to the queue whatever of want it lacks. It returns
+// a *calquetags.NotCalquesError if the queue's tags now name another tool
+// (one created under the name since checkExistingQueue looked), and writes
+// nothing then; any other failure is a warning.
+func convergeQueueTags(ctx context.Context, client SQSAPI, name, url string, want map[string]string) error {
 	have, err := client.ListQueueTags(ctx, &sqs.ListQueueTagsInput{QueueUrl: aws.String(url)})
 	if err != nil {
 		_, _ = fmt.Fprintf(calquetags.Warn, "[tags] WARNING: could not read queue %s's tags (needs sqs:ListQueueTags), "+
-			"so an untagged queue from an older calque stays untagged: %v\n", name, err)
-		return
+			"so any of calque's tags it lacks stay missing: %v\n", name, err)
+		return nil
 	}
+	if other := have.Tags[tags.ManagedBy]; other != "" && other != string(tags.ToolCalque) {
+		return calquetags.CheckOwned(calquetags.KindQueue, name, url, have.Tags)
+	}
+	// A queue with no managed-by here is the one the CreateQueue above just
+	// created tagged, read before its tags show: checkExistingQueue found no
+	// queue. Converge writes nothing to it.
 	add := calquetags.Converge(have.Tags, want)
 	if len(add) == 0 {
-		return
+		return nil
 	}
 	if _, err := client.TagQueue(ctx, &sqs.TagQueueInput{QueueUrl: aws.String(url), Tags: add}); err != nil {
 		_, _ = fmt.Fprintf(calquetags.Warn, "[tags] WARNING: could not tag queue %s (needs sqs:TagQueue); "+
 			"calque's cleanup will not recognise it: %v\n", name, err)
 	}
+	return nil
 }
 
 // poolOpenRetryDelay mirrors taskpool's openQueueRetryDelay — a package var so
@@ -348,8 +396,36 @@ func (q *SQSQueue) DeleteQueue(ctx context.Context) error {
 // propagation lag, which has no bearing on a delete — a queue that isn't
 // visible on the first lookup here is either already deleted or never
 // existed, and either way there is nothing further to wait for.
+//
+// calque#230: it deletes the queue only if it is tagged
+// spore-host:managed-by=calque. A queue named like a pool's that names
+// another tool, or none, is refused with a *calquetags.NotCalquesError naming
+// it and left as it is, and so is one whose tags cannot be read: a name alone
+// does not make a queue calque's to delete.
 func DeletePoolQueueIfExists(ctx context.Context, client SQSAPI, model string) error {
-	return calquefootprint.DeleteQueueIfExists(ctx, client, PoolQueueName(model))
+	name := PoolQueueName(model)
+	got, err := client.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(name)})
+	if isNonExistentQueue(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("resolve queue %s for deletion: %w", name, err)
+	}
+	url := aws.ToString(got.QueueUrl)
+	have, err := client.ListQueueTags(ctx, &sqs.ListQueueTagsInput{QueueUrl: aws.String(url)})
+	if isNonExistentQueue(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read queue %s's tags to check it is calque's before deleting it (needs sqs:ListQueueTags): %w", name, err)
+	}
+	if err := calquetags.CheckOwned(calquetags.KindQueue, name, url, have.Tags); err != nil {
+		return err
+	}
+	if _, err := client.DeleteQueue(ctx, &sqs.DeleteQueueInput{QueueUrl: aws.String(url)}); err != nil && !isNonExistentQueue(err) {
+		return fmt.Errorf("delete queue %s: %w", name, err)
+	}
+	return nil
 }
 
 // RunQueueName derives the SQS queue name for a fleet run's shard queue,
@@ -426,7 +502,13 @@ func OpenRunQueue(ctx context.Context, client SQSAPI, runID string) (*SQSQueue, 
 
 // DeleteRunQueueIfExists deletes a fleet run's shard queue by run id,
 // tolerating the queue already being gone — mirrors
-// DeletePoolQueueIfExists's exact idempotent-delete shape and rationale.
+// DeletePoolQueueIfExists's idempotent-delete shape.
+//
+// Unlike DeletePoolQueueIfExists it does not read the queue's tags first:
+// its one caller is the fleet run whose CreateRunQueue, earlier in the same
+// process, created the queue or found it tagged as calque's and refused it
+// otherwise (calque#230). That includes a queue it had to create untagged
+// for want of sqs:TagQueue, which is still this run's to remove.
 func DeleteRunQueueIfExists(ctx context.Context, client SQSAPI, runID string) error {
 	return calquefootprint.DeleteQueueIfExists(ctx, client, RunQueueName(runID))
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/spore-host/calque/internal/calquetags"
 	"github.com/spore-host/calque/internal/lifecyclemark"
 	"github.com/spore-host/cohort"
+	"github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/launcher"
 	"github.com/spore-host/spawn/pkg/taskcohort"
@@ -278,8 +279,9 @@ func ProvisionFleetWorkers(ctx context.Context, client *spawnaws.Client, cfg Fle
 }
 
 // DiscoverFleetWorkerIDs lists every instance currently tagged as belonging
-// to this fleet run (calque:fleet-run == runID) and returns their
-// EntityIDs — discoverPoolWorkerIDs' run-scoped sibling. Used by
+// to this fleet run (calque:fleet-run == runID) and as calque's
+// (spore-host:managed-by=calque, calque#230) and returns their EntityIDs —
+// discoverPoolWorkerIDs' run-scoped sibling. Used by
 // DrainFleetWorkers for teardown, which wants EntityIDs (Reconciler.Drain's
 // own argument type) and every state (stopped/pending included, not just
 // running) so a not-yet-terminated worker in ANY state still gets drained.
@@ -294,7 +296,7 @@ func DiscoverFleetWorkerIDs(ctx context.Context, client taskcohort.LaunchAPI, ru
 	}
 	ids := make([]cohort.EntityID, 0, len(insts))
 	for _, in := range insts {
-		if in.Tags[fleetWorkerTag] == runID {
+		if in.Tags[fleetWorkerTag] == runID && tags.IsManagedBy(in.Tags, tags.ToolCalque) {
 			ids = append(ids, cohort.EntityID(in.Name))
 		}
 	}

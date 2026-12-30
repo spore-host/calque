@@ -3,6 +3,7 @@ package calquefootprint
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -236,20 +237,69 @@ func TestClassifyGrace(t *testing.T) {
 	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/idle")), footprint.ClassActive, false)
 }
 
-func TestClassifyLegacyNameNotDeletable(t *testing.T) {
+// TestClassifyNameOnlyIsNotReported (calque#230): a resource with calque's
+// name but no spore-host:managed-by=calque is not calque's. It used to be
+// reported as legacy-name; now it is left out of the report, named in a
+// warning, and what it shows still counts as activity.
+func TestClassifyNameOnlyIsNotReported(t *testing.T) {
 	s := fixture()
 	rr := RealRunRolePrefix + "0123456789abcdef"
+	idle := PoolQueueName("org/idle")
 	s.Roles[1].Tags = map[string]string{"spawn:managed": "true"} // made before calque#227
 	s.Profiles[1].Tags = nil
-	s.Queues[1].Tags = nil
+	s.Queues[1].Tags = map[string]string{managedTag: "true"} // a calque:* tag is not ownership
 	fp := Classify(s, now, 0)
-	for _, r := range []footprint.Resource{find(t, fp, TypeRole, rr), find(t, fp, TypeInstanceProfile, rr), find(t, fp, TypeQueue, PoolQueueName("org/idle"))} {
-		if r.Ownership != footprint.OwnershipLegacyName || r.Deletable {
-			t.Errorf("%s %s: ownership %s deletable %v; want legacy-name, not deletable", r.Type, r.Name, r.Ownership, r.Deletable)
+	for _, r := range fp.Report.Resources {
+		if r.Ownership == footprint.OwnershipLegacyName {
+			t.Errorf("%s %s: ownership legacy-name; a name no longer makes a resource calque's", r.Type, r.Name)
 		}
-		if r.Class != footprint.ClassLitter {
-			t.Errorf("%s %s: class %s; a legacy resource is still classified", r.Type, r.Name, r.Class)
+		if (r.Type == TypeRole || r.Type == TypeInstanceProfile) && r.Name == rr || r.Type == TypeQueue && r.Name == idle {
+			t.Errorf("%s %s reported (%s, deletable %v); a resource not tagged calque's must not be", r.Type, r.Name, r.Ownership, r.Deletable)
 		}
+	}
+	w := strings.Join(fp.Report.Warnings, "\n")
+	for _, want := range []string{"not reported: 3 resource(s)", TypeRole + " " + rr, TypeInstanceProfile + " " + rr, TypeQueue + " " + idle, "spore-host:managed-by=calque by hand"} {
+		if !strings.Contains(w, want) {
+			t.Errorf("warnings %q do not contain %q", w, want)
+		}
+	}
+	// The tagged resources are still there, classed as before.
+	wantClass(t, find(t, fp, TypeRole, PoolWorkerRole), footprint.ClassActive, false)
+	wantClass(t, find(t, fp, TypeQueue, PoolQueueName("org/busy")), footprint.ClassActive, false)
+}
+
+// TestClassifyActivityOutsideTheReportStillCounts: an instance with calque's
+// calque:* tags but no managed-by=calque is not reported, but it still keeps
+// the calque profile it runs under active, so teardown cannot pull a role
+// out from under it.
+func TestClassifyActivityOutsideTheReportStillCounts(t *testing.T) {
+	s := fixture()
+	delete(s.Instances[0].Tags, tags.ManagedBy)
+	fp := Classify(s, now, 0)
+	for _, r := range fp.Report.Resources {
+		if r.Type == TypeInstance {
+			t.Errorf("instance %s reported (%s); one not tagged calque's must not be", r.Name, r.Ownership)
+		}
+	}
+	if w := strings.Join(fp.Report.Warnings, "\n"); !strings.Contains(w, TypeInstance+" i-0b05 (no spore-host:managed-by)") {
+		t.Errorf("warnings %q do not name the instance", w)
+	}
+	wantClass(t, find(t, fp, TypeInstanceProfile, PoolWorkerRole), footprint.ClassActive, false)
+	wantClass(t, find(t, fp, TypeRole, PoolWorkerRole), footprint.ClassActive, false)
+}
+
+// TestClassifyNotReportedWarningIsCapped: the warning names at most
+// notReportedMax and counts the rest.
+func TestClassifyNotReportedWarningIsCapped(t *testing.T) {
+	s := fixture()
+	for i := range notReportedMax + 2 {
+		name := PoolQueueName(fmt.Sprintf("org/old-%d", i))
+		s.Queues = append(s.Queues, Queue{Region: "us-east-1", Name: name, ARN: queueARN("us-east-1", name), Created: old})
+	}
+	fp := Classify(s, now, 0)
+	w := strings.Join(fp.Report.Warnings, "\n")
+	if !strings.Contains(w, fmt.Sprintf("not reported: %d resource(s)", notReportedMax+2)) || !strings.Contains(w, "and 2 more") {
+		t.Errorf("warnings %q; want %d counted and the last 2 summed up", w, notReportedMax+2)
 	}
 }
 

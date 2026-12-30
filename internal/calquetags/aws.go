@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithy "github.com/aws/smithy-go"
 
@@ -59,73 +60,140 @@ func legacySpawnKeys(have map[string]string) []string {
 	return keys
 }
 
+// CheckRole is the ownership check calque makes before it hands the IAM role
+// name to spawn's CreateOrGetInstanceProfile, which writes to a role and
+// instance profile it finds (their boundary, policies and the role in the
+// profile) whoever they belong to. It reads the role and the instance profile
+// of the same name (spawn names them alike) and returns:
+//
+//   - nil when each is missing (spawn creates it, tagged with calque's tags:
+//     a role or profile created by that call is calque's) or tagged
+//     spore-host:managed-by=calque;
+//   - a *NotCalquesError for each that exists without calque's managed-by:
+//     one that names another tool (calque#266), and one that names none,
+//     such as a role an older calque made carrying only spawn's spawn:* tags
+//     (calque#230). The caller refuses the role, before anything is written;
+//   - the read error, when a read fails: ownership is then unknown, so the
+//     caller stops too. spawn's call makes the same two reads.
+//
+// It needs iam:GetRole and iam:GetInstanceProfile, which spawn's role setup
+// already needs.
+//
+// spawn's CreateOrGetInstanceProfile does not say whether it created the
+// role or found it, so this read, made before it, is how calque tells: what
+// CheckRole found missing and then exists was created by that call, tagged
+// as calque's, and EnsureRoleTags then reads it as calque's.
+func CheckRole(ctx context.Context, api IAMAPI, name string) error {
+	var errs []error
+	role, err := api.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
+	switch {
+	case isNoSuchEntity(err):
+	case err != nil:
+		errs = append(errs, fmt.Errorf("read role %s to check it is calque's: %w", name, err))
+	default:
+		errs = append(errs, CheckOwned(KindRole, name, "", roleTags(role)))
+	}
+	prof, err := api.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(name)})
+	switch {
+	case isNoSuchEntity(err):
+	case err != nil:
+		errs = append(errs, fmt.Errorf("read instance profile %s to check it is calque's: %w", name, err))
+	default:
+		errs = append(errs, CheckOwned(KindInstanceProfile, name, "", profileTags(prof)))
+	}
+	return errors.Join(errs...)
+}
+
 // EnsureRoleTags brings the IAM role name, and the instance profile of the
 // same name (spawn's CreateOrGetInstanceProfile names them alike), up to want.
+// It is called after every CreateOrGetInstanceProfile, new role or not, and
+// writes only what is missing or wrong (see Converge), so the common case is
+// two reads and no write. It also makes calque's tags win if spawn ever
+// stamps its own on create.
 //
-// spawn's CreateOrGetInstanceProfile tags a role only when it creates it, so a
-// role an older calque created, which carries only spawn's spawn:* tags, would
-// otherwise stay invisible to cleanup forever. It is called after every
-// CreateOrGetInstanceProfile, new role or not, and writes only what is missing
-// or wrong (see Converge), so the common case is two reads and no write. It
-// also makes calque's managed-by win if spawn ever stamps its own on create.
+// It writes only to a role and profile that are calque's: both must be read
+// tagged spore-host:managed-by=calque. If either is read without it, naming
+// another tool (calque#266) or none (calque#230), nothing is written to
+// either, and the error is a *NotCalquesError for each (errors.Is
+// ErrNotCalques): the caller refuses the role for the run. CheckRole, called
+// before spawn's call, refuses such a role first; this catches one that
+// changed hands in between. A role spawn's call just created carries
+// calque's tags (IAMRoleConfig.Tags, applied at CreateRole and
+// CreateInstanceProfile), so it is read as calque's.
 //
 // It also removes spawn's legacy ownership tags (spawnLegacyKeys) from the
-// role and from the profile, each when it was read tagged
-// spore-host:managed-by=calque (libs#87, calque#264). spawn stopped adding
-// them to another tool's IAM in v0.186.0, but a role or profile made before
-// that still claims to be spawn's as well as calque's. A role or profile
-// read with another tool's managed-by, or with none, is left as it is: its
-// spawn:* keys are not calque's to remove. The removal is one UntagRole or
-// UntagInstanceProfile naming exactly the keys present, so a role already
-// clean costs no write.
+// role and from the profile (libs#87, calque#264). spawn stopped adding them
+// to another tool's IAM in v0.186.0, but a role or profile made before that
+// still claims to be spawn's as well as calque's. The removal is one
+// UntagRole or UntagInstanceProfile naming exactly the keys present, so a
+// role already clean costs no write.
 //
 // Needs iam:TagRole and iam:TagInstanceProfile, and iam:UntagRole and
 // iam:UntagInstanceProfile for the removal; the reads use iam:GetRole and
-// iam:GetInstanceProfile, which spawn already needs. The error is for the
-// caller to warn about: an untagged role is a cleanup gap, and a role still
-// carrying spawn's tags is claimed twice, neither a reason to fail a run.
+// iam:GetInstanceProfile, which spawn already needs. Any error but the
+// refusal is for the caller to warn about: an untagged role is a cleanup
+// gap, and a role still carrying spawn's tags is claimed twice, neither a
+// reason to fail a run.
 func EnsureRoleTags(ctx context.Context, api IAMAPI, name string, want map[string]string) error {
-	tagErr, untagErr := ensureRoleTags(ctx, api, name, want)
-	return errors.Join(tagErr, untagErr)
+	refusal, tagErr, untagErr := ensureRoleTags(ctx, api, name, want)
+	return errors.Join(refusal, tagErr, untagErr)
 }
 
-// ensureRoleTags is EnsureRoleTags with its failures kept apart: tagErr for
-// reading or tagging, untagErr for removing spawn's legacy tags.
-func ensureRoleTags(ctx context.Context, api IAMAPI, name string, want map[string]string) (tagErr, untagErr error) {
+// ensureRoleTags is EnsureRoleTags with its failures kept apart: refusal for
+// a role or profile that is not calque's, tagErr for reading or tagging,
+// untagErr for removing spawn's legacy tags.
+func ensureRoleTags(ctx context.Context, api IAMAPI, name string, want map[string]string) (refusal, tagErr, untagErr error) {
 	var tagErrs, untagErrs []error
+	var roleHave, profHave map[string]string
 	role, err := api.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
 	if err != nil {
 		tagErrs = append(tagErrs, fmt.Errorf("read role %s tags: %w", name, err))
 	} else {
-		have := roleTags(role)
-		if add := Converge(have, want); len(add) > 0 {
-			if _, err := api.TagRole(ctx, &iam.TagRoleInput{RoleName: aws.String(name), Tags: iamtags.FromMap(add)}); err != nil {
-				tagErrs = append(tagErrs, fmt.Errorf("tag role %s: %w", name, err))
-			}
-		}
-		if keys := legacySpawnKeys(have); len(keys) > 0 {
-			if _, err := api.UntagRole(ctx, &iam.UntagRoleInput{RoleName: aws.String(name), TagKeys: keys}); err != nil {
-				untagErrs = append(untagErrs, fmt.Errorf("remove %s from role %s: %w", strings.Join(keys, ", "), name, err))
-			}
-		}
+		roleHave = roleTags(role)
 	}
 	prof, err := api.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(name)})
 	if err != nil {
 		tagErrs = append(tagErrs, fmt.Errorf("read instance profile %s tags: %w", name, err))
 	} else {
-		have := profileTags(prof)
-		if add := Converge(have, want); len(add) > 0 {
+		profHave = profileTags(prof)
+	}
+	// Ownership before any write: a role or profile that is not calque's is
+	// left exactly as it was, and so is the other one.
+	var refusals []error
+	if role != nil {
+		refusals = append(refusals, CheckOwned(KindRole, name, "", roleHave))
+	}
+	if prof != nil {
+		refusals = append(refusals, CheckOwned(KindInstanceProfile, name, "", profHave))
+	}
+	if refusal = errors.Join(refusals...); refusal != nil {
+		return refusal, nil, nil
+	}
+	if role != nil {
+		if add := Converge(roleHave, want); len(add) > 0 {
+			if _, err := api.TagRole(ctx, &iam.TagRoleInput{RoleName: aws.String(name), Tags: iamtags.FromMap(add)}); err != nil {
+				tagErrs = append(tagErrs, fmt.Errorf("tag role %s: %w", name, err))
+			}
+		}
+		if keys := legacySpawnKeys(roleHave); len(keys) > 0 {
+			if _, err := api.UntagRole(ctx, &iam.UntagRoleInput{RoleName: aws.String(name), TagKeys: keys}); err != nil {
+				untagErrs = append(untagErrs, fmt.Errorf("remove %s from role %s: %w", strings.Join(keys, ", "), name, err))
+			}
+		}
+	}
+	if prof != nil {
+		if add := Converge(profHave, want); len(add) > 0 {
 			if _, err := api.TagInstanceProfile(ctx, &iam.TagInstanceProfileInput{InstanceProfileName: aws.String(name), Tags: iamtags.FromMap(add)}); err != nil {
 				tagErrs = append(tagErrs, fmt.Errorf("tag instance profile %s: %w", name, err))
 			}
 		}
-		if keys := legacySpawnKeys(have); len(keys) > 0 {
+		if keys := legacySpawnKeys(profHave); len(keys) > 0 {
 			if _, err := api.UntagInstanceProfile(ctx, &iam.UntagInstanceProfileInput{InstanceProfileName: aws.String(name), TagKeys: keys}); err != nil {
 				untagErrs = append(untagErrs, fmt.Errorf("remove %s from instance profile %s: %w", strings.Join(keys, ", "), name, err))
 			}
 		}
 	}
-	return errors.Join(tagErrs...), errors.Join(untagErrs...)
+	return nil, errors.Join(tagErrs...), errors.Join(untagErrs...)
 }
 
 func roleTags(out *iam.GetRoleOutput) map[string]string {
@@ -142,10 +210,14 @@ func profileTags(out *iam.GetInstanceProfileOutput) map[string]string {
 	return iamtags.ToMap(out.InstanceProfile.Tags)
 }
 
-// WarnRoleTags runs EnsureRoleTags and writes any error to Warn, one warning
-// for the tagging and one for the removal of spawn's legacy tags.
-func WarnRoleTags(ctx context.Context, api IAMAPI, name string, want map[string]string) {
-	tagErr, untagErr := ensureRoleTags(ctx, api, name, want)
+// WarnRoleTags runs EnsureRoleTags and writes its tagging failures to Warn,
+// one warning for the tagging and one for the removal of spawn's legacy
+// tags. It returns the refusal, a *NotCalquesError for a role or profile
+// that is not calque's: the one outcome a run must not go on past, since
+// running calque's workers under another tool's role, or one nobody can
+// show is calque's, mixes ownership.
+func WarnRoleTags(ctx context.Context, api IAMAPI, name string, want map[string]string) error {
+	refusal, tagErr, untagErr := ensureRoleTags(ctx, api, name, want)
 	if tagErr != nil {
 		_, _ = fmt.Fprintf(Warn, "[tags] WARNING: could not tag IAM role/instance profile %s (needs iam:TagRole and iam:TagInstanceProfile); "+
 			"it works, but calque's cleanup will not recognise it: %v\n", name, tagErr)
@@ -155,6 +227,17 @@ func WarnRoleTags(ctx context.Context, api IAMAPI, name string, want map[string]
 			"(needs iam:UntagRole and iam:UntagInstanceProfile); it works, and calque's cleanup still recognises it, "+
 			"but it stays claimed by spawn as well as calque: %v\n", name, untagErr)
 	}
+	return refusal
+}
+
+// isNoSuchEntity reports whether err is IAM's NoSuchEntity.
+func isNoSuchEntity(err error) bool {
+	var nse *iamtypes.NoSuchEntityException
+	if errors.As(err, &nse) {
+		return true
+	}
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchEntity"
 }
 
 // PutObjectAPI is the one S3 call PutObject needs.

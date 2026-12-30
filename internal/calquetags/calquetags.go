@@ -137,16 +137,27 @@ func legalValueRune(r rune) bool {
 
 // Converge returns the tags in want that have is missing or holds a
 // different value for, which a caller then applies with the service's tag
-// call (TagRole, TagQueue, CreateTags). It is how calque brings a resource
-// created by an older calque, or re-tagged by something else, up to date
-// without rewriting what is already right.
+// call (TagRole, TagQueue, CreateTags). It is how calque brings one of its
+// own resources up to date (a scope, schema or calque:* key an older calque
+// did not write) without rewriting what is already right.
+//
+// It converges only a resource that is already calque's: have must say
+// spore-host:managed-by=calque. For any other have, one that names another
+// tool or names none, it returns nothing, so calque never writes its tags
+// onto a resource it does not own: never over another tool's managed-by
+// (calque#266), and never onto a resource matched only by its name
+// (calque#230). Callers check ownership first (CheckOwned) and refuse such a
+// resource. Since have already says calque, Converge never writes
+// spore-host:managed-by itself.
 //
 // spore-host:created is never moved once present: cleanup's grace period
 // counts from it, so re-stamping it on every reuse would keep a resource
-// looking new forever. A resource that has none gets want's value, i.e. "now"
-// for a resource calque finds but did not tag when it created it.
+// looking new forever. A resource that has none gets want's value.
 func Converge(have, want map[string]string) map[string]string {
 	out := map[string]string{}
+	if !tags.IsManagedBy(have, tags.ToolCalque) {
+		return out
+	}
 	for k, v := range want {
 		cur, ok := have[k]
 		if k == tags.Created && ok {

@@ -360,7 +360,8 @@ func runTeardown(ctx context.Context, o teardownOpts, env teardownEnv) error {
 }
 
 // complete reports whether every step ended with its resource gone, or kept
-// for good by the guard (user data, a legacy name, not calque's): nothing in
+// for good by the guard (user data, not calque's, or a legacy-name row in a
+// plan from a calque before calque#230): nothing in
 // use or changed since the plan (refused), skipped behind one, failed or cut
 // short. Only then does teardown finish its lease rather than release it.
 func complete(res *footprint.Result) bool {

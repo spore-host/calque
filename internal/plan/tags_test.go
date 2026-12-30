@@ -3,6 +3,7 @@ package plan
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -94,18 +95,73 @@ func TestRealRunInstanceProfile_TaggedThroughSpawn(t *testing.T) {
 	}
 }
 
-// TestRealRunInstanceProfile_TagsAnOlderRole: spawn reuses an existing role
-// without tagging it; calque adds its set.
-func TestRealRunInstanceProfile_TagsAnOlderRole(t *testing.T) {
+// iamWrites returns the IAM operations in ops that change something.
+func iamWrites(ops []string) []string {
+	var w []string
+	for _, op := range ops {
+		if !strings.HasPrefix(op, "Get") && !strings.HasPrefix(op, "List") {
+			w = append(w, op)
+		}
+	}
+	return w
+}
+
+// TestRealRunInstanceProfile_RefusesARoleNotCalques (calque#266, calque#230):
+// a real-run role and profile with calque's name whose managed-by names
+// another tool, or names none (an older calque's carrying only spawn's
+// spawn:* tags, no longer adopted by its name), are refused before spawn's
+// CreateOrGetInstanceProfile runs: the error names the role and its owner,
+// or says how to tag it, and nothing at all is written to IAM.
+func TestRealRunInstanceProfile_RefusesARoleNotCalques(t *testing.T) {
+	name := roleNameForBucket("my-bucket")
+	for what, tc := range map[string]struct {
+		seeded map[string]string
+		want   []string
+	}{
+		"another tool's": {map[string]string{tags.ManagedBy: string(tags.ToolLagotto), "spawn:managed": "true"},
+			[]string{"IAM role " + name + " is tagged spore-host:managed-by=lagotto", "lagotto's, not calque's"}},
+		"spawn's legacy only": {map[string]string{"spawn:managed": "true"},
+			[]string{"IAM role " + name + " has calque's name but no spore-host:managed-by tag",
+				"aws iam tag-role --role-name " + name + " --tags Key=spore-host:managed-by,Value=calque", "Otherwise delete it"}},
+		"untagged": {nil, []string{"IAM instance profile " + name + " has calque's name but no spore-host:managed-by tag"}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := awstest.NewIAM()
+			f.SeedRole(name, tc.seeded)
+			cfg := awstest.Config(awstest.Services{"IAM": f.Handle, "STS": awstest.STS(awstest.DefaultAccount)})
+			profile, err := RealRunInstanceProfile(context.Background(), spawnaws.NewClientFromConfig(cfg), "us-east-1", "my-bucket")
+			if !errors.Is(err, calquetags.ErrNotCalques) || profile != "" {
+				t.Fatalf("RealRunInstanceProfile = %q, %v; want a refusal (calquetags.ErrNotCalques)", profile, err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q lacks %q", err, w)
+				}
+			}
+			if w := iamWrites(f.Ops()); len(w) != 0 {
+				t.Errorf("wrote %v to IAM; spawn must not have been called", w)
+			}
+			if got := f.RoleTags(name); len(got) != len(tc.seeded) || got[tags.ManagedBy] != tc.seeded[tags.ManagedBy] {
+				t.Errorf("role tags = %v, want them as seeded (%v)", got, tc.seeded)
+			}
+		})
+	}
+}
+
+// TestRealRunInstanceProfile_TagsCalquesOlderRole: spawn reuses an existing
+// role of calque's without tagging it; calque adds the rest of its set.
+func TestRealRunInstanceProfile_TagsCalquesOlderRole(t *testing.T) {
 	f := awstest.NewIAM()
 	name := roleNameForBucket("my-bucket")
-	f.SeedRole(name, map[string]string{"spawn:managed": "true"})
+	f.SeedRole(name, map[string]string{tags.ManagedBy: "calque"})
 	cfg := awstest.Config(awstest.Services{"IAM": f.Handle, "STS": awstest.STS(awstest.DefaultAccount)})
 	if _, err := RealRunInstanceProfile(context.Background(), spawnaws.NewClientFromConfig(cfg), "us-east-1", "my-bucket"); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.RoleTags(name); !tags.IsManagedBy(got, tags.ToolCalque) {
-		t.Errorf("role tags = %v, want managed-by=calque added", got)
+	for what, got := range map[string]map[string]string{"role": f.RoleTags(name), "profile": f.ProfileTags(name)} {
+		if !tags.IsManagedBy(got, tags.ToolCalque) || got[tags.Scope] != "bucket:my-bucket" {
+			t.Errorf("%s tags = %v, want calque's set (scope bucket:my-bucket) added", what, got)
+		}
 	}
 }
 
@@ -231,10 +287,12 @@ func TestEnsureNFSSecurityGroup_TaggedAtCreate(t *testing.T) {
 	}
 }
 
-// TestEnsureNFSSecurityGroup_TagsAnOlderGroup: a calque-nfs-sg an older
-// calque created untagged is found, reused, and tagged with CreateTags.
-func TestEnsureNFSSecurityGroup_TagsAnOlderGroup(t *testing.T) {
-	e := &ec2SG{existing: &ec2types.SecurityGroup{GroupId: aws.String("sg-old"), GroupName: aws.String(nfsSecurityGroupName)}}
+// TestEnsureNFSSecurityGroup_TagsCalquesOlderGroup: a calque-nfs-sg of
+// calque's that lacks part of the set is found, reused, and tagged with
+// CreateTags; one already tagged needs nothing.
+func TestEnsureNFSSecurityGroup_TagsCalquesOlderGroup(t *testing.T) {
+	e := &ec2SG{existing: &ec2types.SecurityGroup{GroupId: aws.String("sg-old"), GroupName: aws.String(nfsSecurityGroupName),
+		Tags: ec2tags.FromMap(map[string]string{tags.ManagedBy: "calque"})}}
 	cfg := awstest.Config(awstest.Services{"EC2": e.handle})
 	tagtest.New(t, tags.ToolCalque).Install(&cfg)
 
@@ -245,8 +303,8 @@ func TestEnsureNFSSecurityGroup_TagsAnOlderGroup(t *testing.T) {
 	if id != "sg-old" || e.created != nil {
 		t.Fatalf("id = %q, created = %v; want the existing group reused", id, e.created)
 	}
-	if len(e.tagged) != 1 || e.tagged[0].Resources[0] != "sg-old" || !tags.IsManagedBy(ec2tags.ToMap(e.tagged[0].Tags), tags.ToolCalque) {
-		t.Errorf("CreateTags = %+v, want one tagging sg-old managed-by=calque", e.tagged)
+	if len(e.tagged) != 1 || e.tagged[0].Resources[0] != "sg-old" || ec2tags.ToMap(e.tagged[0].Tags)[tags.Scope] != "vpc:vpc-1" {
+		t.Errorf("CreateTags = %+v, want one adding scope vpc:vpc-1 to sg-old", e.tagged)
 	}
 
 	// Already tagged: nothing more to write.
@@ -260,13 +318,45 @@ func TestEnsureNFSSecurityGroup_TagsAnOlderGroup(t *testing.T) {
 	}
 }
 
+// TestEnsureNFSSecurityGroup_RefusesAGroupNotCalques (calque#230,
+// calque#266): a calque-nfs-sg found with no managed-by (an older calque's,
+// no longer adopted by its name) or with another tool's is refused, naming
+// it, with no CreateTags and no CreateSecurityGroup; before calque#230 the
+// untagged one was tagged as calque's.
+func TestEnsureNFSSecurityGroup_RefusesAGroupNotCalques(t *testing.T) {
+	for what, tc := range map[string]struct {
+		tags map[string]string
+		want string
+	}{
+		"untagged":       {nil, "aws ec2 create-tags --resources sg-old --tags Key=spore-host:managed-by,Value=calque"},
+		"calque:managed": {map[string]string{calquetags.Managed: "true"}, "no spore-host:managed-by tag"},
+		"another tool's": {map[string]string{tags.ManagedBy: "spawn"}, "is tagged spore-host:managed-by=spawn"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			e := &ec2SG{existing: &ec2types.SecurityGroup{GroupId: aws.String("sg-old"), GroupName: aws.String(nfsSecurityGroupName),
+				Tags: ec2tags.FromMap(tc.tags)}}
+			cfg := awstest.Config(awstest.Services{"EC2": e.handle})
+			id, err := EnsureNFSSecurityGroup(context.Background(), cfg, "vpc-1")
+			if !errors.Is(err, calquetags.ErrNotCalques) || id != "" {
+				t.Fatalf("EnsureNFSSecurityGroup = %q, %v; want a refusal", id, err)
+			}
+			if !strings.Contains(err.Error(), "security group calque-nfs-sg (sg-old)") || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name the group or lacks %q", err, tc.want)
+			}
+			if len(e.tagged) != 0 || e.created != nil {
+				t.Errorf("CreateTags %+v / CreateSecurityGroup %+v on a group that is not calque's", e.tagged, e.created)
+			}
+		})
+	}
+}
+
 // TestEnsureNFSSecurityGroup_TagFailureIsAWarning: the group still works.
 func TestEnsureNFSSecurityGroup_TagFailureIsAWarning(t *testing.T) {
 	var warn bytes.Buffer
 	prev := calquetags.Warn
 	calquetags.Warn = &warn
 	t.Cleanup(func() { calquetags.Warn = prev })
-	e := &ec2SG{existing: &ec2types.SecurityGroup{GroupId: aws.String("sg-old")}}
+	e := &ec2SG{existing: &ec2types.SecurityGroup{GroupId: aws.String("sg-old"), Tags: ec2tags.FromMap(map[string]string{tags.ManagedBy: "calque"})}}
 	cfg := awstest.Config(awstest.Services{"EC2": func(op string, in any) (any, error) {
 		if op == "CreateTags" {
 			return nil, &awstest.APIError{Code: "UnauthorizedOperation"}

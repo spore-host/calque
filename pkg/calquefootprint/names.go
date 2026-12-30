@@ -44,7 +44,10 @@ const (
 )
 
 // The tag keys the footprint reads besides libs/tags'. They match
-// internal/calquetags.
+// internal/calquetags. They find instances, and say which pool or fleet run
+// one works for, so that what uses a queue or profile of calque's counts as
+// activity. None of them makes a resource calque's: only
+// spore-host:managed-by=calque does (calque#230).
 const (
 	managedTag   = "calque:managed"
 	poolModelTag = "calque:pool-model"

@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
+	"github.com/spore-host/calque/internal/calquetags"
+	"github.com/spore-host/libs/tags"
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
 	"github.com/spore-host/spawn/pkg/taskcohort"
 )
@@ -89,15 +92,21 @@ func newFakeLaunchAPI() *fakeLaunchAPI {
 }
 
 // seed adds an instance tagged as belonging to model, as ProvisionWorkers's
-// own base.Tags would have stamped it.
+// own base.Tags would have stamped it (calque:pool-model, and
+// spore-host:managed-by=calque since calque#227).
 func (f *fakeLaunchAPI) seed(name, instanceID, model string) {
+	f.seedTagged(name, instanceID, map[string]string{poolModelTag: model, tags.ManagedBy: string(tags.ToolCalque)})
+}
+
+// seedTagged adds a running instance with exactly the tags t.
+func (f *fakeLaunchAPI) seedTagged(name, instanceID string, t map[string]string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.instances[name] = spawnaws.InstanceInfo{
 		InstanceID: instanceID,
 		Name:       name,
 		State:      "running",
-		Tags:       map[string]string{poolModelTag: model},
+		Tags:       t,
 	}
 }
 
@@ -105,14 +114,7 @@ func (f *fakeLaunchAPI) seed(name, instanceID, model string) {
 // fleetWorkerTag (calque:fleet-run) instead of poolModelTag, as
 // ProvisionFleetWorkers' own base.Tags would have stamped it.
 func (f *fakeLaunchAPI) seedFleet(name, instanceID, runID string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.instances[name] = spawnaws.InstanceInfo{
-		InstanceID: instanceID,
-		Name:       name,
-		State:      "running",
-		Tags:       map[string]string{fleetWorkerTag: runID},
-	}
+	f.seedTagged(name, instanceID, map[string]string{fleetWorkerTag: runID, tags.ManagedBy: string(tags.ToolCalque)})
 }
 
 func (f *fakeLaunchAPI) Launch(_ context.Context, _ spawnaws.LaunchConfig) (*spawnaws.LaunchResult, error) {
@@ -175,11 +177,17 @@ func newFakeSQS() *fakeSQS {
 }
 
 // seedQueue creates a live queue for name with the given depth counters, as
-// if CreatePoolQueue had already run and some claims were in flight.
+// if CreatePoolQueue had already run and some claims were in flight: tagged
+// spore-host:managed-by=calque, as CreatePoolQueue tags it (calque#227).
 func (f *fakeSQS) seedQueue(name string, visible, notVisible int) {
+	f.seedQueueTags(name, visible, notVisible, map[string]string{tags.ManagedBy: string(tags.ToolCalque)})
+}
+
+// seedQueueTags is seedQueue with the queue's tags t (nil for none).
+func (f *fakeSQS) seedQueueTags(name string, visible, notVisible int, t map[string]string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.queues[name] = &fakeQueueState{url: "mem://" + name, visible: visible, notVisible: notVisible}
+	f.queues[name] = &fakeQueueState{url: "mem://" + name, visible: visible, notVisible: notVisible, tags: maps.Clone(t)}
 }
 
 func (f *fakeSQS) CreateQueue(_ context.Context, in *sqs.CreateQueueInput, _ ...func(*sqs.Options)) (*sqs.CreateQueueOutput, error) {
@@ -374,6 +382,62 @@ func TestDeletePool_NoQueueIsNotAnError(t *testing.T) {
 	}
 	if launch.terminatedCount() != 1 {
 		t.Errorf("terminated count = %d, want 1", launch.terminatedCount())
+	}
+}
+
+// TestDeletePool_LeavesWorkersNotTaggedCalques (calque#230): a worker is
+// found by its calque:pool-model tag, but that tag alone does not make it
+// calque's. One without spore-host:managed-by=calque, or with another tool's,
+// is not terminated, whatever its pool tag says.
+func TestDeletePool_LeavesWorkersNotTaggedCalques(t *testing.T) {
+	launch := newFakeLaunchAPI()
+	launch.seed("calque-pool-resnet-worker-0", "i-1", "resnet")
+	launch.seedTagged("calque-pool-resnet-worker-1", "i-2", map[string]string{poolModelTag: "resnet"})
+	launch.seedTagged("calque-pool-resnet-worker-2", "i-3", map[string]string{poolModelTag: "resnet", tags.ManagedBy: string(tags.ToolSpawn)})
+	sqsc := newFakeSQS()
+	sqsc.seedQueue(PoolQueueName("resnet"), 0, 0)
+
+	if err := deletePool(context.Background(), launch, sqsc, newFakeIAM(), testAccount, "resnet", "us-east-1"); err != nil {
+		t.Fatalf("deletePool: %v", err)
+	}
+	if got := strings.Join(launch.terminated, ","); got != "i-1" {
+		t.Errorf("terminated %q, want only i-1, the worker tagged calque's", got)
+	}
+}
+
+// TestDeletePool_RefusesAQueueNotCalques (calque#230): DeletePool finds the
+// queue by its name, and deletes it only when it is tagged calque's. Any
+// other queue with that name is refused and kept, and so is the worker
+// role's grant on it, so a retry after the clash is resolved is consistent.
+func TestDeletePool_RefusesAQueueNotCalques(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tags map[string]string
+	}{
+		{"untagged", nil},
+		{"calque:managed only", map[string]string{calquetags.Managed: "true"}},
+		{"another tool's", map[string]string{tags.ManagedBy: string(tags.ToolSpawn)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureGrantLog(t)
+			fi := newFakeIAM()
+			if _, err := ensureWorkerProfile(context.Background(), &fakeProfiles{iam: fi}, fi, poolWorkerGrant(testAccount, poolCfg("resnet"))); err != nil {
+				t.Fatal(err)
+			}
+			sqsc := newFakeSQS()
+			sqsc.seedQueueTags(PoolQueueName("resnet"), 0, 0, tc.tags)
+
+			err := deletePool(context.Background(), newFakeLaunchAPI(), sqsc, fi, testAccount, "resnet", "us-east-1")
+			if !errors.Is(err, calquetags.ErrNotCalques) || !strings.Contains(err.Error(), PoolQueueName("resnet")) {
+				t.Fatalf("deletePool: %v; want a refusal naming the queue", err)
+			}
+			if sqsc.queueDeleted(PoolQueueName("resnet")) {
+				t.Error("a queue not tagged calque's was deleted")
+			}
+			if !fi.grantsQueue(PoolWorkerRoleName, poolQueueARN(testAccount, "us-east-1", "resnet")) {
+				t.Error("the grant went although the queue was kept")
+			}
+		})
 	}
 }
 

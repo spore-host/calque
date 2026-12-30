@@ -45,7 +45,8 @@ Two different things need permissions, and they're easy to conflate:
    whose credentials may `iam:CreatePolicy` creates it. Otherwise a run that
    creates or reuses a calque role stops, before writing anything to it, with
    spawn's error naming `spawn setup-account`. The role setup also reads the
-   boundary (`iam:GetPolicy`), moves a role an older calque made onto it
+   boundary (`iam:GetPolicy`), moves an existing calque role made before
+   the boundary onto it
    (`iam:PutRolePermissionsBoundary`), and attaches spawn's shared spored
    policy (`/spore-host/spored-baseline-policy-v<N>`, with
    `iam:ListAttachedRolePolicies`, `iam:GetPolicyVersion` and
@@ -59,10 +60,17 @@ Two different things need permissions, and they're easy to conflate:
    which the role setup already needs), `s3:PutObjectTagging` on your bucket
    (S3 refuses a tagged `PutObject` without it), `ec2:CreateTags` (which
    launching already needs), and for `calque pool`/`calque fleetrun`
-   `sqs:TagQueue` and `sqs:ListQueueTags`. A missing tagging permission
-   never fails a run: calque creates or writes the resource untagged and
-   prints a `[tags] WARNING` naming the permission. An untagged resource
-   works, but calque's cleanup will not recognise it as calque's.
+   `sqs:TagQueue` and `sqs:ListQueueTags`. Reusing an existing queue, and
+   `calque pool delete`, first read its tags to check it is calque's
+   (`sqs:GetQueueUrl` and `sqs:ListQueueTags`); without them the command
+   stops. A missing tagging permission does not fail the run that creates
+   the resource: calque creates or writes it untagged and prints a
+   `[tags] WARNING` naming the permission. An untagged resource works for
+   that run, but it is not calque's: calque's cleanup will not recognise
+   it, and a later command that would reuse it, or `calque pool delete`,
+   refuses it (see below). An IAM role, instance profile or `calque-nfs-sg`
+   is never created untagged: without the tagging permission its create
+   fails.
 
    **Removing spawn's old ownership tags (calque#264).** spawn releases
    before v0.186.0 tagged every role and profile spawn's library created,
@@ -73,10 +81,28 @@ Two different things need permissions, and they're easy to conflate:
    `spore-host:managed-by=calque`, it removes exactly those spawn keys. That
    needs `iam:UntagRole` on `arn:aws:iam::ACCOUNT:role/calque-*` and
    `iam:UntagInstanceProfile` on
-   `arn:aws:iam::ACCOUNT:instance-profile/calque-*`. A role or profile tagged
-   for another tool, or with no `spore-host:managed-by`, is left as it is.
-   Without the permissions the run goes on and prints a `[tags] WARNING`
-   naming them; the role works, and calque's cleanup still recognises it.
+   `arn:aws:iam::ACCOUNT:instance-profile/calque-*`. Without the
+   permissions the run goes on and prints a `[tags] WARNING` naming them;
+   the role works, and calque's cleanup still recognises it.
+
+   **A calque name is not enough (calque#230, calque#266).** calque's
+   names are fixed (`calque-real-run-<hash>`, `calque-pool-worker`,
+   `calque-fleet-worker`, `calque-pool-<model>`, `calque-fleet-<run-id>`,
+   `calque-nfs-sg`), so before it uses one it finds in the account it reads
+   the resource's tags, and it uses it only if it is tagged
+   `spore-host:managed-by=calque`. It never writes `spore-host:managed-by`
+   on something that exists. A role or instance profile, queue or
+   security group with calque's name that is tagged for another tool is
+   refused, with an error naming it and the tool, and left exactly as it
+   is. One with no `spore-host:managed-by` (made by a calque from before
+   calque#227, or by hand, or carrying only spawn's `spawn:*` tags) is
+   refused too, because calque cannot tell it is calque's. The error names
+   it and says how to resolve it: if you have checked that it is calque's,
+   tag it by hand, for example
+   `aws iam tag-role --role-name calque-pool-worker --tags Key=spore-host:managed-by,Value=calque`
+   (and `aws iam tag-instance-profile` for its profile); otherwise delete
+   it. A role that calque's setup creates in the same run is created with
+   the tag and is used as before.
 
    **Footprint and teardown (calque#228).** `calque footprint` only reads:
    `iam:ListRoles`, `iam:GetRole`, `iam:ListRolePolicies`,
@@ -203,8 +229,14 @@ An instance calque launches through spawn also carries spawn's own
 `spawn:*` tags, and spawn's TTL backstop keys on those, so it still
 applies. Its `spore-host:managed-by` is `calque`, not `spawn`, because
 calque owns its lifecycle (it terminates the instance, drains the fleet,
-deletes the pool). An IAM role, security group or queue that an older
-calque created untagged is tagged the next time calque uses it.
+deletes the pool). An IAM role, security group or queue with calque's
+name but not calque's tag (one an older calque created untagged, say) is
+not calque's: calque refuses to use it, `calque footprint` does not list
+it, and teardown never deletes it (calque#230). Tag it
+`spore-host:managed-by=calque` by hand if you have checked that it is
+calque's, or delete it. `calque pool delete` and the fleet drain likewise
+terminate only workers tagged `spore-host:managed-by=calque`, and delete
+only a queue tagged so.
 
 Not tagged yet: objects the instance writes with the AWS CLI rather than
 from Go (the bootstrap log, the `ami bake` done marker and log, the

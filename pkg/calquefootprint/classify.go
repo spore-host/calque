@@ -104,9 +104,18 @@ func (f *Footprint) UnmarshalJSON(b []byte) error {
 // comes from something live (an instance, messages, an ENI, the grace) or
 // from what a listing could not show.
 //
-// Ownership is tagged when spore-host:managed-by=calque, foreign when it
-// names another tool, and legacy-name otherwise (the name, or a calque:* tag,
-// matched a resource calque made before calque#227). Classes:
+// Ownership comes from spore-host:managed-by alone (calque#230). A resource
+// tagged managed-by=calque is reported, as tagged. One whose managed-by names
+// another tool is reported, as foreign, only when it has one of calque's
+// names (a role, instance profile, queue grant, queue or calque-nfs-sg): a
+// name clash, which calque's commands refuse (calque#266) and which the
+// report shows so the refusal can be traced. Anything else Collect read is
+// not calque's and is not reported: a resource with calque's name but no
+// managed-by (no longer adopted by its name: there is no legacy-name row),
+// and an instance, AMI or snapshot that carries calque's calque:* tags but
+// not managed-by=calque. One warning names them. They still count as
+// activity for the resources of calque's they use: an instance under a
+// calque profile keeps it active, whoever's the instance is. Classes:
 //
 //   - active: an instance; a queue with workers, messages, or created within
 //     the grace; a security group with ENIs; a role or profile a live
@@ -134,6 +143,9 @@ func Classify(s *Snapshot, now time.Time, grace time.Duration) *Footprint {
 	rep := footprint.NewReport(Tool, s.Account, now)
 	rep.Resources = c.resources()
 	rep.Warnings = append(rep.Warnings, s.Warnings...)
+	if w := c.notReportedWarning(); w != "" {
+		rep.Warnings = append(rep.Warnings, w)
+	}
 	for _, k := range sortedKeys(s.Incomplete) {
 		rep.Warnings = append(rep.Warnings, "listing failed: "+k+"; what it would have shown is treated as active")
 	}
@@ -161,6 +173,9 @@ type classifier struct {
 	queueClass   map[string]footprint.Class
 	grantClass   map[string]footprint.Class // InlinePolicyID -> class
 	roleClass    map[string]footprint.Class
+
+	// notReported are the resources read but not calque's, for the warning.
+	notReported []footprint.Resource
 }
 
 func (c *classifier) partition() string {
@@ -234,20 +249,46 @@ func (c *classifier) instancesUnseen() string {
 	return ""
 }
 
+// ownership is a resource's ownership from its spore-host:managed-by tag
+// alone: tagged when it says calque, foreign when it names another tool, and
+// "" when it names none. Neither its name nor a calque:* tag makes a
+// resource calque's (calque#230), so there is no legacy-name.
 func ownership(t map[string]string) footprint.Ownership {
-	switch v, ok := t[tags.ManagedBy]; {
-	case ok && v == string(Tool):
+	switch v := t[tags.ManagedBy]; {
+	case v == string(Tool):
 		return footprint.OwnershipTagged
-	case ok && v != "":
+	case v != "":
 		return footprint.OwnershipForeign
 	}
-	return footprint.OwnershipLegacyName
+	return ""
+}
+
+// namedTypes are the types Collect finds by calque's names. A foreign one is
+// a name clash, and is reported; a foreign instance, AMI or snapshot (found
+// by a calque:* tag) or S3 object is not.
+var namedTypes = map[string]bool{
+	TypeRole: true, TypeInstanceProfile: true, TypeRolePolicy: true, TypeQueue: true, TypeSecurityGroup: true,
+}
+
+// reported says whether a resource of ownership o goes in the report.
+func reported(typ string, o footprint.Ownership) bool {
+	switch o {
+	case footprint.OwnershipTagged:
+		return true
+	case footprint.OwnershipForeign:
+		return namedTypes[typ]
+	}
+	return false
 }
 
 func (c *classifier) add(out *[]footprint.Resource, r footprint.Resource, d Detail) {
 	r.Scope = r.Tags[tags.Scope]
 	if r.Ownership == "" {
 		r.Ownership = ownership(r.Tags)
+	}
+	if !reported(r.Type, r.Ownership) {
+		c.notReported = append(c.notReported, r)
+		return
 	}
 	r.Deletable, r.Reason = footprint.Deletable(r, Tool, Patterns())
 	if !r.Deletable && r.Reason == footprint.ReasonInUse && d.Why != "" {
@@ -475,6 +516,32 @@ func (c *classifier) resources() []footprint.Resource {
 			Region: region, Name: o.Key, Class: class, Tags: o.Tags}, d)
 	}
 	return out
+}
+
+// notReportedMax is the most resources notReportedWarning names.
+const notReportedMax = 10
+
+// notReportedWarning is the warning naming what Collect read that is not
+// calque's and so is not reported, or "" if there is none.
+func (c *classifier) notReportedWarning() string {
+	if len(c.notReported) == 0 {
+		return ""
+	}
+	var names []string
+	for i, r := range c.notReported {
+		if i == notReportedMax {
+			names = append(names, fmt.Sprintf("and %d more", len(c.notReported)-notReportedMax))
+			break
+		}
+		owner := "no " + tags.ManagedBy
+		if v := r.Tags[tags.ManagedBy]; v != "" {
+			owner = tags.ManagedBy + "=" + v
+		}
+		names = append(names, fmt.Sprintf("%s %s (%s)", r.Type, r.Name, owner))
+	}
+	return fmt.Sprintf("not reported: %d resource(s) with calque's names or calque:* tags that are not tagged %s=%s, "+
+		"so are not calque's: teardown never deletes them, and calque refuses to use a role, instance profile, queue or "+
+		"security group among them. If one is calque's, tag it %s=%s by hand: %s", len(c.notReported), tags.ManagedBy, Tool, tags.ManagedBy, Tool, strings.Join(names, ", "))
 }
 
 func (c *classifier) imageARN(region, id string) string {
