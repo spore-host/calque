@@ -47,6 +47,11 @@ per [semver.org](https://semver.org/#spec-item-4).
   `SPORE_LASTMILE=reap`, finish it). Between checks it makes no AWS call
   after the command.
 
+- **`github.com/spore-host/libs` v0.64.0 → v0.65.0** (spore-host/libs#116).
+  The last mile now judges the us-east-1 lifecycle table in the global scope,
+  after the residue, so its debug log names that table's check
+  `Scope: global`. calque's last mile closes no table either way.
+
 - **`github.com/spore-host/libs` v0.62.0 → v0.64.0** (spore-host/libs#87,
   step 4). `footprint.Deletable` now refuses a resource another tool also
   claims, and names that tool ("also claimed by <tool> (<key>)").
