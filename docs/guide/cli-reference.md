@@ -394,17 +394,50 @@ mark's IAM is in the
 
 ## After a command: the last mile
 
-Source: `cmd/calque/lastmile.go` (spore-host/libs#78, part of
+Source: `cmd/calque/lastmile.go` (spore-host/libs#78, calque#271, part of
 leave-no-trace spore-host/spore-host#752). After `analyze`, `smoke`,
 `real`, `ramp`, `pool`, `ami` and `spawn-run`, calque runs libs'
-`lastmile` check, in report mode: it looks for a calque teardown lease in
-the `spore-host-lifecycle` table in `us-east-1` whose holder stopped
-heartbeating, and for an empty lifecycle table there, and says what it
-would do. It deletes nothing and writes nothing to the table. It never
-writes to stdout, never changes the exit status, and adds at most 3 s to
-a command (the account lookup it needs runs alongside the command). Each
-check is rate-limited to once per 6 h per account, in
+`lastmile` check: it looks for calque's teardown lease in the
+`spore-host-lifecycle` table in `us-east-1` held by a teardown whose holder
+stopped heartbeating (a `calque teardown --mode reap` that was
+interrupted, or a backstop that claimed calque's lease and died), and for
+an empty lifecycle table there. By default it only reports what it would
+do: it deletes nothing and writes nothing to the table. It never writes to
+stdout and never changes the exit status. It adds at most 3 s to a
+command (the account lookup it needs runs alongside the command), or at
+most 30 s to the one command that finds a stale calque teardown to plan.
+Each check is rate-limited to once per 6 h per account, in
 `~/.spore-host/lifecycle.json`, so most invocations only read that file.
+It does nothing in spore.host's own infra account.
+
+With `SPORE_LASTMILE=reap` it finishes such a teardown instead, if it can
+carry it to the end:
+
+- It plans only what the teardown left in the lease's own scope: calque's
+  IAM roles, instance profiles and queue grants, each tagged
+  `spore-host:managed-by=calque` and not `spore-host:role=service`. It
+  reads every enabled region at once to see what uses them, and does not
+  read AMIs, snapshots or S3. It never deletes an instance, an AMI, a
+  snapshot, an S3 object, a queue or `calque-nfs-sg`. If the teardown left
+  a queue, `calque-nfs-sg` or a live calque instance, or anything else it
+  would delete or refuse as in use in a region, the last mile reports it
+  and claims nothing. Finish it with
+  `calque footprint --all-regions -o json | calque teardown --plan - --mode reap`.
+- Before it claims the lease it re-checks every row as teardown does, and
+  checks, changing nothing, that your credentials may make every delete
+  (each IAM call sent for a name that cannot exist) and every lease write
+  (each sent with a condition no item meets). If one is refused or cannot
+  be told, or anything would be kept in use, it claims nothing and writes
+  nothing.
+- Under the lease it deletes as `calque teardown` does: each row read
+  again right before its delete. It then finishes the lease, or releases
+  or suspends it as teardown would.
+- It never creates or deletes the `spore-host-lifecycle` table, and never
+  closes an empty one. The table is shared by every spore.host tool and
+  costs nothing empty. Other tools' last miles close empty tables
+  (lagotto's does by default).
+- After a run that removed something it prints one line to stderr naming
+  what went, whatever `CALQUE_DEBUG` says.
 
 It does not run after `version`, `help`, `footprint`, `teardown`, `run`
 (local, never touches AWS) or `session` (runs on the GPU host, local state
@@ -415,11 +448,11 @@ is when a leftover would show.
 
 | Variable | Effect |
 |---|---|
-| `SPORE_LASTMILE` | `off` turns the last mile off. `report` (also unset or unknown) reports. `reap` runs as `report` and says so in the debug log: calque's last mile does not reap (spore-host/libs#79). Other spore.host tools may reap under it. |
+| `SPORE_LASTMILE` | `off` turns the last mile off. `report` (also unset or unknown) reports. `reap` finishes a stale calque teardown as above; it is never the default in this release. Other spore.host tools read the same variable. |
 | `CALQUE_DEBUG` | Any value but empty, `0`, `false`, `no` or `off` prints the last mile's findings and its one-line summary to stderr, prefixed `debug:`. |
 
 Without `dynamodb:GetItem` and `dynamodb:Scan` on that table it skips
-quietly (a `CALQUE_DEBUG` line); see
+quietly (a `CALQUE_DEBUG` line). Reap needs more; see
 [`getting-started.md`](getting-started.md) for the permissions.
 
 ## `calque version`

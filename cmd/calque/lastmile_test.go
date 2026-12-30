@@ -31,9 +31,10 @@ type lmWorld struct {
 	dynamo *lifecycletest.Fake
 	dir    string
 
-	mu     sync.Mutex
-	events []string
-	log    []string
+	mu      sync.Mutex
+	events  []string
+	log     []string
+	notices []string
 }
 
 func newLMWorld(t *testing.T) *lmWorld {
@@ -53,6 +54,18 @@ func (w *lmWorld) debugf(format string, args ...any) {
 	w.log = append(w.log, fmt.Sprintf(format, args...))
 }
 
+func (w *lmWorld) notice(line string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.notices = append(w.notices, line)
+}
+
+func (w *lmWorld) noticeList() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.notices...)
+}
+
 func (w *lmWorld) logText() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -65,10 +78,12 @@ func (w *lmWorld) eventList() []string {
 	return append([]string(nil), w.events...)
 }
 
-// env is the production wiring (lastmile.Run included) over the fakes.
+// env is the production wiring (lastmile.Run and the reap switch included)
+// over the fakes.
 func (w *lmWorld) env() lastMileEnv {
 	return lastMileEnv{
 		mode: lastmile.ModeFromEnv,
+		reap: lastMileReapEnabled,
 		loadAWS: func(context.Context) (aws.Config, error) {
 			w.event("lookup")
 			return w.acct.Config(), nil
@@ -78,10 +93,12 @@ func (w *lmWorld) env() lastMileEnv {
 			w.event("lastmile")
 			return lastmile.Run(ctx, o)
 		},
-		now:       func() time.Time { return fpNow },
-		statePath: filepath.Join(w.dir, "lifecycle.json"),
-		wait:      lastMileWait,
-		debugf:    w.debugf,
+		now:        func() time.Time { return fpNow },
+		statePath:  filepath.Join(w.dir, "lifecycle.json"),
+		wait:       lastMileWait,
+		resumeWait: lastMileResumeWait,
+		debugf:     w.debugf,
+		notice:     w.notice,
 	}
 }
 
@@ -236,10 +253,9 @@ func TestLastMileOff(t *testing.T) {
 	}
 }
 
-// The real lastmile.Run over a stale calque teardown: it reports, in the
-// debug log only, and changes nothing. SPORE_LASTMILE=reap too: libs reaps
-// under it since spore-host/libs#79, and calque's last mile runs it as report
-// (lastMileReapEnabled is off), saying so.
+// The real lastmile.Run over a stale calque teardown, in report mode (the
+// default): it reports, in the debug log only, and changes nothing. So does
+// SPORE_LASTMILE=reap with the reap switch off, saying so.
 func TestLastMileReportsStaleTeardownOnlyInTheDebugLog(t *testing.T) {
 	for _, mode := range []string{"", "report", "reap"} {
 		t.Run("mode="+mode, func(t *testing.T) {
@@ -247,9 +263,11 @@ func TestLastMileReportsStaleTeardownOnlyInTheDebugLog(t *testing.T) {
 			w := newLMWorld(t)
 			w.seedStaleTeardown(t)
 			before := w.writes()
+			env := w.env()
+			env.reap = false
 			var code int
 			stdout, stderr := captureStdio(t, func() {
-				code = realMain([]string{"pool", "list"}, w.env(), w.command(0))
+				code = realMain([]string{"pool", "list"}, env, w.command(0))
 			})
 			if code != 0 || stdout != "" || stderr != "" {
 				t.Errorf("exit %d, stdout %q, stderr %q: want 0 and nothing", code, stdout, stderr)
@@ -275,6 +293,9 @@ func TestLastMileReportsStaleTeardownOnlyInTheDebugLog(t *testing.T) {
 			}
 			if ops := w.acct.Ops(); len(ops) > 0 {
 				t.Errorf("report mode changed the account: %v", ops)
+			}
+			if n := w.noticeList(); len(n) > 0 {
+				t.Errorf("report mode printed a notice: %v", n)
 			}
 		})
 	}
@@ -406,7 +427,7 @@ func TestLastMileNeverChangesExitCodeOrStdout(t *testing.T) {
 			w := newLMWorld(t)
 			w.seedStaleTeardown(t)
 			env := w.env()
-			env.wait = time.Second
+			env.wait, env.resumeWait = time.Second, time.Second
 			fault(&env)
 			var code int
 			start := time.Now()
@@ -414,7 +435,7 @@ func TestLastMileNeverChangesExitCodeOrStdout(t *testing.T) {
 			if code != want || stdout != "" {
 				t.Errorf("%s: exit %d (want %d), stdout %q", name, code, want, stdout)
 			}
-			if d := time.Since(start); d > env.wait+time.Second {
+			if d := time.Since(start); d > env.resumeWait+time.Second {
 				t.Errorf("%s: took %s", name, d)
 			}
 		}
@@ -422,52 +443,67 @@ func TestLastMileNeverChangesExitCodeOrStdout(t *testing.T) {
 }
 
 func TestLastMileOptionsWiring(t *testing.T) {
-	t.Setenv(lastmile.EnvVar, "reap")
-	w := newLMWorld(t)
-	env := w.env()
-	var got lastmile.Options
-	env.run = func(_ context.Context, o lastmile.Options) lastmile.Result {
-		got = o
-		return lastmile.Result{}
-	}
-	realMain([]string{"pool", "list"}, env, w.command(0))
+	for _, mode := range []lastmile.Mode{lastmile.ModeReport, lastmile.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			t.Setenv(lastmile.EnvVar, string(mode))
+			w := newLMWorld(t)
+			env := w.env()
+			var got lastmile.Options
+			env.run = func(_ context.Context, o lastmile.Options) lastmile.Result {
+				got = o
+				return lastmile.Result{}
+			}
+			realMain([]string{"pool", "list"}, env, w.command(0))
 
-	if got.Tool != tags.ToolCalque || got.Account != fpAcct {
-		t.Errorf("tool %q account %q", got.Tool, got.Account)
+			if got.Tool != tags.ToolCalque || got.Account != fpAcct {
+				t.Errorf("tool %q account %q", got.Tool, got.Account)
+			}
+			if strings.Join(got.Regions, ",") != defaultLeaseRegion {
+				t.Errorf("regions %v, want [%s]: calque keeps one item, scope global, there", got.Regions, defaultLeaseRegion)
+			}
+			if got.Lifecycle == nil {
+				t.Fatal("no lifecycle client")
+			}
+			if r, err := got.Lifecycle.RegionFor(lifecycle.ScopeGlobal); err != nil || r != defaultLeaseRegion {
+				t.Errorf("control region %q (%v), want %s", r, err, defaultLeaseRegion)
+			}
+			if got.Footprint == nil || got.Deleter == nil {
+				t.Error("no Footprint or Deleter")
+			}
+			if len(got.Patterns) != len(calquefootprint.Patterns()) {
+				t.Errorf("%d patterns, want calquefootprint's %d", len(got.Patterns), len(calquefootprint.Patterns()))
+			}
+			if len(got.Residue) != 0 {
+				t.Errorf("residue %v: calque has none", got.Residue)
+			}
+			if got.FullVisibility || got.Activity != nil || len(got.NoTeardown) != 0 {
+				t.Error("FullVisibility or NoTeardown set: calque's backstop owns its idleness, and the last mile resumes its teardown")
+			}
+			if got.Mode != mode {
+				t.Errorf("mode %q under %s=%s, want %s", got.Mode, lastmile.EnvVar, mode, mode)
+			}
+			// No stale teardown: the routine budget.
+			if got.Budget < lastMileMinBudget || got.Budget > lastMileWait {
+				t.Errorf("budget %s, want within [%s, %s]", got.Budget, lastMileMinBudget, lastMileWait)
+			}
+			if got.StatePath != env.statePath || got.Logf == nil || got.Now == nil {
+				t.Errorf("state %q, logf set %v, now set %v", got.StatePath, got.Logf != nil, got.Now != nil)
+			}
+			err := got.Deleter.Delete(context.Background(), footprint.Resource{})
+			_, isReap := got.Deleter.(lastMileReapDeleter)
+			switch {
+			case mode == lastmile.ModeReport && (!errors.Is(err, errLastMileReportOnly) || isReap):
+				t.Errorf("report Deleter.Delete: %v (reap deleter %v), want the report-only refusal", err, isReap)
+			case mode == lastmile.ModeReap && (!isReap || !isRefusal(err)):
+				t.Errorf("reap Deleter %T: Delete of an empty row = %v, want the guard's refusal", got.Deleter, err)
+			}
+		})
 	}
-	if strings.Join(got.Regions, ",") != defaultLeaseRegion {
-		t.Errorf("regions %v, want [%s]: calque keeps one item, scope global, there", got.Regions, defaultLeaseRegion)
-	}
-	if got.Lifecycle == nil {
-		t.Fatal("no lifecycle client")
-	}
-	if r, err := got.Lifecycle.RegionFor(lifecycle.ScopeGlobal); err != nil || r != defaultLeaseRegion {
-		t.Errorf("control region %q (%v), want %s", r, err, defaultLeaseRegion)
-	}
-	if got.Footprint == nil || got.Deleter == nil {
-		t.Error("no Footprint or Deleter")
-	}
-	if len(got.Patterns) != len(calquefootprint.Patterns()) {
-		t.Errorf("%d patterns, want calquefootprint's %d", len(got.Patterns), len(calquefootprint.Patterns()))
-	}
-	if len(got.Residue) != 0 {
-		t.Errorf("residue %v: calque has none", got.Residue)
-	}
-	if got.FullVisibility || got.Activity != nil {
-		t.Error("FullVisibility set: calque's backstop owns its idleness")
-	}
-	if got.Mode != lastmile.ModeReport {
-		t.Errorf("mode %q under SPORE_LASTMILE=reap, want report: calque's last mile does not reap (lastMileReapEnabled)", got.Mode)
-	}
-	if got.Budget < lastMileMinBudget || got.Budget > lastMileWait {
-		t.Errorf("budget %s, want within [%s, %s]", got.Budget, lastMileMinBudget, lastMileWait)
-	}
-	if got.StatePath != env.statePath || got.Logf == nil || got.Now == nil {
-		t.Errorf("state %q, logf set %v, now set %v", got.StatePath, got.Logf != nil, got.Now != nil)
-	}
-	if err := got.Deleter.Delete(context.Background(), footprint.Resource{}); !errors.Is(err, errLastMileReportOnly) {
-		t.Errorf("Deleter.Delete: %v, want a refusal", err)
-	}
+}
+
+func isRefusal(err error) bool {
+	var re *footprint.RefusalError
+	return errors.As(err, &re)
 }
 
 // The default env stays in budget too: production constants are bounded.
@@ -475,8 +511,16 @@ func TestLastMileBudgetIsBounded(t *testing.T) {
 	if lastMileWait > 5*time.Second || lastMileMinBudget >= lastMileWait {
 		t.Errorf("wait %s, min budget %s", lastMileWait, lastMileMinBudget)
 	}
-	if d := defaultLastMileEnv(); d.wait != lastMileWait || d.statePath != "" {
-		t.Errorf("default env: wait %s, state %q", d.wait, d.statePath)
+	// The resume budget is lastmile's default, and leaves the plan (the
+	// footprint by a quarter of it, then the re-check and the probes) time
+	// before the three reserves lastmile keeps for a claim (a quarter each,
+	// at most 5 s).
+	reserve := min(lastMileResumeWait/4, 5*time.Second)
+	if lastMileResumeWait > lastmile.DefaultBudget || lastMileResumeWait <= lastMileWait || lastMileResumeWait/4 >= lastMileResumeWait-3*reserve {
+		t.Errorf("resume wait %s: no room to plan before the claim's %s", lastMileResumeWait, 3*reserve)
+	}
+	if d := defaultLastMileEnv(); d.wait != lastMileWait || d.resumeWait != lastMileResumeWait || d.statePath != "" || d.notice == nil {
+		t.Errorf("default env: wait %s, resume wait %s, state %q, notice set %v", d.wait, d.resumeWait, d.statePath, d.notice != nil)
 	}
 
 	t.Setenv(lastmile.EnvVar, "")
@@ -519,48 +563,71 @@ func (h hangingDynamo) GetItem(ctx context.Context, _ *dynamodb.GetItemInput, _ 
 	return nil, ctx.Err()
 }
 
-// Past planBy the footprint and the re-check give up at once, so a stale
-// teardown in a big account still finishes its scope inside the budget.
+// Past readBy the footprint, and past planBy report mode's re-check, give up
+// at once, so a stale teardown in a big account still finishes its scope
+// inside the budget.
 func TestLastMilePlannerStopsAtItsShare(t *testing.T) {
-	p := &lastMilePlanner{cfg: fpAccount().Config(), account: fpAcct, now: func() time.Time { return fpNow }, planBy: time.Now().Add(-time.Second)}
+	past := time.Now().Add(-time.Second)
+	p := &lastMilePlanner{cfg: fpAccount().Config(), account: fpAcct, now: func() time.Time { return fpNow }, readBy: past, planBy: past}
 	if _, err := p.footprint(context.Background()); !errors.Is(err, errLastMilePlanTime) {
-		t.Errorf("footprint past planBy: %v", err)
+		t.Errorf("footprint past readBy: %v", err)
 	}
 	if _, err := (lastMileDeleter{p}).Describe(context.Background(), footprint.Resource{}); !errors.Is(err, errLastMilePlanTime) {
 		t.Errorf("Describe past planBy: %v", err)
 	}
 
-	p = &lastMilePlanner{cfg: fpAccount().Config(), account: fpAcct, now: func() time.Time { return fpNow }, planBy: time.Now().Add(time.Minute)}
+	later := time.Now().Add(time.Minute)
+	p = &lastMilePlanner{cfg: fpAccount().Config(), account: fpAcct, now: func() time.Time { return fpNow }, readBy: later, planBy: later}
 	rep, err := p.footprint(context.Background())
-	if err != nil || rep.Tool != tags.ToolCalque || rep.Account != fpAcct || len(rep.Resources) != 3 {
+	if err != nil || rep.Tool != tags.ToolCalque || rep.Account != fpAcct {
 		t.Fatalf("footprint: %v, %+v", err, rep)
+	}
+	// The role, its profile and the pool queue; not the S3 object (no
+	// bucket is read).
+	if len(rep.Resources) != 3 {
+		t.Errorf("%d rows, want 3: %+v", len(rep.Resources), rep.Resources)
+	}
+	// The pool queue is regional: the last mile would finish the lease
+	// without it, so the footprint says so, and lastmile claims nothing.
+	if w := strings.Join(rep.Warnings, "\n"); !strings.Contains(w, "1 regional row(s)") || !strings.Contains(w, calquefootprint.PoolQueueName("m")) {
+		t.Errorf("warnings %v, want the regional queue named", rep.Warnings)
 	}
 }
 
-// The reap switch (spore-host/libs#79) is off: SPORE_LASTMILE=reap runs as
-// report. Switched on, it would pass reap to lastmile, whose gate would
-// still claim nothing of calque's: its Deleter has no probes.
-func TestLastMileReapIsSwitchedOff(t *testing.T) {
-	if lastMileReapEnabled || defaultLastMileEnv().reap {
-		t.Fatal("calque's last mile reaps under SPORE_LASTMILE=reap")
+// The reap switch (spore-host/libs#79, calque#271) is on, and the default
+// is still report: an unset SPORE_LASTMILE never reaps. Turned off, reap runs
+// as report.
+func TestLastMileReapSwitch(t *testing.T) {
+	if !lastMileReapEnabled || !defaultLastMileEnv().reap {
+		t.Fatal("the reap switch is off: SPORE_LASTMILE=reap runs as report")
 	}
-	t.Setenv(lastmile.EnvVar, "reap")
-	w := newLMWorld(t)
-	env := w.env()
-	env.reap = true
-	var got lastmile.Options
-	env.run = func(_ context.Context, o lastmile.Options) lastmile.Result {
-		got = o
-		return lastmile.Result{}
-	}
-	realMain([]string{"pool", "list"}, env, w.command(0))
-	if got.Mode != lastmile.ModeReap {
-		t.Errorf("switched on: mode %q, want reap", got.Mode)
-	}
-	if strings.Contains(w.logText(), "runs as report") {
-		t.Errorf("switched on, reap was turned down:\n%s", w.logText())
-	}
-	if err := footprint.CanDelete(context.Background(), got.Deleter, footprint.Resource{}); !errors.Is(err, footprint.ErrNoProbe) {
-		t.Errorf("the Deleter probes (%v): lastmile could claim a calque teardown", err)
+	for _, c := range []struct {
+		env  string
+		reap bool
+		want lastmile.Mode
+		said bool
+	}{
+		{"", true, lastmile.ModeReport, false},
+		{"report", true, lastmile.ModeReport, false},
+		{"bogus", true, lastmile.ModeReport, false},
+		{"reap", true, lastmile.ModeReap, false},
+		{"reap", false, lastmile.ModeReport, true},
+	} {
+		t.Setenv(lastmile.EnvVar, c.env)
+		w := newLMWorld(t)
+		env := w.env()
+		env.reap = c.reap
+		var got lastmile.Options
+		env.run = func(_ context.Context, o lastmile.Options) lastmile.Result {
+			got = o
+			return lastmile.Result{}
+		}
+		realMain([]string{"pool", "list"}, env, w.command(0))
+		if got.Mode != c.want {
+			t.Errorf("%s=%q, switch %v: mode %q, want %q", lastmile.EnvVar, c.env, c.reap, got.Mode, c.want)
+		}
+		if said := strings.Contains(w.logText(), "runs as report"); said != c.said {
+			t.Errorf("%s=%q, switch %v: said reap runs as report: %v", lastmile.EnvVar, c.env, c.reap, said)
+		}
 	}
 }

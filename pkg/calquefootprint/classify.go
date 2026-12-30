@@ -26,6 +26,10 @@ type Footprint struct {
 	// reads them.
 	Incomplete []string `json:"-"`
 	AllRegions bool     `json:"-"`
+	// Notes are what ResumeInventory says that is no warning: what it read
+	// that is not calque's, and so is in no plan (Classify makes that one of
+	// the Report's Warnings instead). Not in the JSON.
+	Notes []string `json:"-"`
 }
 
 // Detail is what calque saw about one resource, beyond the Report schema.
@@ -135,6 +139,12 @@ func (f *Footprint) UnmarshalJSON(b []byte) error {
 // and a grant go before their role, and a kept queue keeps its grant and
 // role.
 func Classify(s *Snapshot, now time.Time, grace time.Duration) *Footprint {
+	return classify(s, now, grace, false)
+}
+
+// classify is Classify. With notesApart, the warning naming what is not
+// reported goes to Footprint.Notes instead of the Report's Warnings.
+func classify(s *Snapshot, now time.Time, grace time.Duration, notesApart bool) *Footprint {
 	if grace <= 0 {
 		grace = Grace
 	}
@@ -143,7 +153,10 @@ func Classify(s *Snapshot, now time.Time, grace time.Duration) *Footprint {
 	rep := footprint.NewReport(Tool, s.Account, now)
 	rep.Resources = c.resources()
 	rep.Warnings = append(rep.Warnings, s.Warnings...)
-	if w := c.notReportedWarning(); w != "" {
+	var notes []string
+	if w := c.notReportedWarning(); w != "" && notesApart {
+		notes = append(notes, w)
+	} else if w != "" {
 		rep.Warnings = append(rep.Warnings, w)
 	}
 	for _, k := range sortedKeys(s.Incomplete) {
@@ -154,7 +167,7 @@ func Classify(s *Snapshot, now time.Time, grace time.Duration) *Footprint {
 			"only %s listed: IAM roles and profiles are classed active, since an instance in another region could use them (use --all-regions)",
 			strings.Join(s.Regions, ", ")))
 	}
-	return &Footprint{Report: rep, Details: c.details, Incomplete: sortedKeys(s.Incomplete), AllRegions: s.AllRegions}
+	return &Footprint{Report: rep, Details: c.details, Incomplete: sortedKeys(s.Incomplete), AllRegions: s.AllRegions, Notes: notes}
 }
 
 type classifier struct {

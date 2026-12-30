@@ -155,6 +155,76 @@ func Inventory(ctx context.Context, c Clients, o Options, now time.Time) (*Footp
 	return Classify(s, now, Grace), nil
 }
 
+// ResumeInventory is the footprint a resume of an interrupted `calque
+// teardown` needs (calque#271): Inventory's rows that teardown can delete or
+// must refuse, read in the time of the slowest region rather than the sum of
+// every region, for calque's last mile, which has seconds to plan.
+//
+// It reads IAM in full (calque's roles, their inline and managed policies,
+// and calque's instance profiles), and in each of o.Regions the queues,
+// calque's live instances and calque-nfs-sg with its network interfaces:
+// Collect's reads, made at once (IAM and each region in its own goroutine,
+// so Clients must be safe for concurrent use, as ClientsFromConfig's are),
+// and merged in Collect's order, so it classes every row it reports as
+// Inventory would. It leaves out what no teardown deletes and nothing it
+// deletes depends on: baked AMIs and their snapshots (user data, kept), and
+// S3 objects (o.Buckets must be empty: the last mile, like spawn's reaper,
+// knows no bucket). A failed listing is Incomplete and a warning, as in
+// Collect.
+//
+// One thing differs from Inventory: what it read that is not calque's (the
+// warning Classify adds about it) is a Note, not a warning. It is in no
+// plan, so it cannot make a plan incomplete, and a caller that claims no
+// lease over a footprint with warnings (libs/lastmile) would otherwise never
+// resume a teardown in an account that has one.
+func ResumeInventory(ctx context.Context, c Clients, o Options, now time.Time) (*Footprint, error) {
+	if o.Account == "" {
+		return nil, errors.New("calquefootprint: Options.Account is required")
+	}
+	if c.IAM == nil || c.SQS == nil || c.EC2 == nil {
+		return nil, errors.New("calquefootprint: Clients.IAM, SQS and EC2 are required")
+	}
+	if len(o.Buckets) > 0 {
+		return nil, errors.New("calquefootprint: ResumeInventory reads no buckets")
+	}
+	// parts[0] is IAM's, parts[i+1] region i's: each written by one
+	// goroutine only.
+	parts := make([]*Snapshot, len(o.Regions)+1)
+	for i := range parts {
+		parts[i] = &Snapshot{Incomplete: map[string]bool{}}
+	}
+	failer := func(p *Snapshot) func(string, error) {
+		return func(key string, err error) {
+			p.Incomplete[key] = true
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s: %v", key, err))
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := collectIAM(ctx, c.IAM, parts[0]); err != nil {
+			failer(parts[0])("iam", err)
+		}
+	})
+	for i, region := range o.Regions {
+		p := parts[i+1]
+		wg.Go(func() { collectRegionResidue(ctx, c, region, p, failer(p)) })
+	}
+	wg.Wait()
+	s := &Snapshot{Account: o.Account, Partition: o.Partition, Regions: append([]string(nil), o.Regions...), AllRegions: o.AllRegions, Incomplete: map[string]bool{}}
+	for _, p := range parts {
+		s.Roles = append(s.Roles, p.Roles...)
+		s.Profiles = append(s.Profiles, p.Profiles...)
+		s.Queues = append(s.Queues, p.Queues...)
+		s.Instances = append(s.Instances, p.Instances...)
+		s.SecurityGroups = append(s.SecurityGroups, p.SecurityGroups...)
+		s.Warnings = append(s.Warnings, p.Warnings...)
+		for k := range p.Incomplete {
+			s.Incomplete[k] = true
+		}
+	}
+	return classify(s, now, Grace, true), nil
+}
+
 func isCalqueRoleName(name string) bool { return matchesName(TypeRole, name) }
 
 // collectIAM lists calque's roles and instance profiles, each read in full.
@@ -342,6 +412,19 @@ func sqsResources(doc string) []string {
 var liveStates = []string{"pending", "running", "shutting-down", "stopping", "stopped"}
 
 func collectRegion(ctx context.Context, c Clients, region string, s *Snapshot, fail func(string, error)) {
+	e := collectRegionResidue(ctx, c, region, s, fail)
+	if e == nil {
+		return
+	}
+	if err := collectImages(ctx, e, region, s); err != nil {
+		fail("ami:"+region, err)
+	}
+}
+
+// collectRegionResidue is collectRegion without the AMIs and snapshots:
+// region's queues, calque's live instances, and calque-nfs-sg with its
+// network interfaces. It returns region's EC2 client, nil if there is none.
+func collectRegionResidue(ctx context.Context, c Clients, region string, s *Snapshot, fail func(string, error)) EC2API {
 	if sq, err := c.SQS(region); err != nil {
 		fail("sqs:"+region, err)
 	} else if err := collectQueues(ctx, sq, region, s); err != nil {
@@ -351,7 +434,7 @@ func collectRegion(ctx context.Context, c Clients, region string, s *Snapshot, f
 	if err != nil {
 		fail("ec2:"+region, err)
 		fail("eni:"+region, err)
-		return
+		return nil
 	}
 	if err := collectInstances(ctx, e, region, s); err != nil {
 		fail("ec2:"+region, err)
@@ -359,9 +442,7 @@ func collectRegion(ctx context.Context, c Clients, region string, s *Snapshot, f
 	if err := collectSecurityGroups(ctx, e, region, s); err != nil {
 		fail("eni:"+region, err)
 	}
-	if err := collectImages(ctx, e, region, s); err != nil {
-		fail("ami:"+region, err)
-	}
+	return e
 }
 
 func collectQueues(ctx context.Context, api SQSAPI, region string, s *Snapshot) error {

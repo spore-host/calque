@@ -85,4 +85,21 @@
 // reads. A re-check that cannot read what may be using a resource fails the
 // step instead. A plan is a snapshot: make a fresh one, since what it classed
 // active stays refused even after it goes idle.
+//
+// # Before a claim: permission probes
+//
+// Every deleter NewDeleter and NewAccountDeleter return is a
+// footprint.Prober (libs#79, calque#271): CanDelete checks, changing
+// nothing, that the caller may make each call its Delete makes, so a caller
+// can refuse a lease it could not carry to the end (footprint.Finishable).
+// Roles, instance profiles and queue grants are probed by name, on names that
+// cannot exist; calque-nfs-sg with DryRun. A queue or an S3 object cannot be
+// probed (neither SQS nor S3 has a dry run, and neither's not-found proves
+// anything), and teardown never deletes an instance, AMI or snapshot:
+// CanDelete refuses all five. See probe.go for each.
+//
+// ResumeInventory is the footprint read for a resume of an interrupted
+// teardown that has seconds rather than minutes (calque's CLI last mile):
+// the same rows for everything teardown acts on, read with every region at
+// once, without AMIs, snapshots and S3.
 package calquefootprint

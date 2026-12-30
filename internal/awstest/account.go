@@ -26,9 +26,17 @@ import (
 // calls calquefootprint makes, enforces the dependency rules AWS does
 // (DeleteRole with a policy or profile left, DeleteSecurityGroup while a
 // rule elsewhere references it or an ENI uses it), and logs every mutating
-// call in order, across services, in Ops.
+// call in order, across services, in Ops. An EC2 revoke or delete with DryRun
+// set answers DryRunOperation, as AWS does for a caller it allows, and
+// changes nothing.
 type Account struct {
 	ID string
+
+	// Hook, if set, sees every call before the account answers it, outside
+	// the account's lock: a test sleeps in it to give AWS latency, or returns
+	// an error (an AccessDenied, say) for the call to fail with instead. It
+	// must be safe for concurrent use. Set it before the first call.
+	Hook func(service, region, op string, input any) error
 
 	mu        sync.Mutex
 	regions   []string
@@ -111,9 +119,27 @@ func NewAccount(id string, regions ...string) *Account {
 // answers.
 func (a *Account) Config() aws.Config {
 	return ConfigRegional(RegionalServices{
-		"IAM": a.handleIAM, "SQS": a.handleSQS, "EC2": a.handleEC2, "S3": a.handleS3,
-		"STS": func(_, op string, in any) (any, error) { return STS(a.ID)(op, in) },
+		"IAM": a.hooked("IAM", a.handleIAM), "SQS": a.hooked("SQS", a.handleSQS),
+		"EC2": a.hooked("EC2", a.handleEC2), "S3": a.hooked("S3", a.handleS3),
+		"STS": a.hooked("STS", func(_, op string, in any) (any, error) { return STS(a.ID)(op, in) }),
 	})
+}
+
+// hooked runs a.Hook, if set, before h.
+func (a *Account) hooked(service string, h RegionalHandler) RegionalHandler {
+	return func(region, op string, in any) (any, error) {
+		if a.Hook != nil {
+			if err := a.Hook(service, region, op, in); err != nil {
+				return nil, err
+			}
+		}
+		return h(region, op, in)
+	}
+}
+
+// dryRun is EC2's answer to a DryRun request it would allow.
+func dryRun(op string) error {
+	return &APIError{Code: "DryRunOperation", Message: "Request would have succeeded, but DryRun flag is set (" + op + ")"}
 }
 
 // --- seeding ---
@@ -652,10 +678,19 @@ func (a *Account) handleEC2(region, op string, input any) (any, error) {
 		}
 		return out, nil
 	case *ec2.RevokeSecurityGroupIngressInput:
+		if aws.ToBool(in.DryRun) {
+			return nil, dryRun(op)
+		}
 		return &ec2.RevokeSecurityGroupIngressOutput{}, a.revoke(region, aws.ToString(in.GroupId), in.SecurityGroupRuleIds, false)
 	case *ec2.RevokeSecurityGroupEgressInput:
+		if aws.ToBool(in.DryRun) {
+			return nil, dryRun(op)
+		}
 		return &ec2.RevokeSecurityGroupEgressOutput{}, a.revoke(region, aws.ToString(in.GroupId), in.SecurityGroupRuleIds, true)
 	case *ec2.DeleteSecurityGroupInput:
+		if aws.ToBool(in.DryRun) {
+			return nil, dryRun(op)
+		}
 		id := aws.ToString(in.GroupId)
 		if a.groups[region][id] == nil {
 			return nil, &APIError{Code: "InvalidGroup.NotFound", Message: "no such group " + id}

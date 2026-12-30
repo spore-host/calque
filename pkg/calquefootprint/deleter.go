@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -51,6 +52,13 @@ type DeleterOptions struct {
 	Now func() time.Time
 	// Grace is how new a resource may be and still be deleted; Grace if 0.
 	Grace time.Duration
+	// ConcurrentRegions makes the re-check of a role or instance profile
+	// read every region's instances at once instead of one region after
+	// the other: the same calls, so the same answer, in the time of the
+	// slowest region rather than the sum of them. Clients.EC2 must then be
+	// safe for concurrent use, as ClientsFromConfig's is. calque's last mile
+	// sets it (calque#271): its re-checks have seconds, not minutes.
+	ConcurrentRegions bool
 }
 
 // NewDeleter returns calque's footprint.Deleter, one per resource type:
@@ -151,8 +159,7 @@ func (d *deleter) profileUsers(ctx context.Context, profileARN string) ([]string
 	if len(d.o.Regions) == 0 {
 		return nil, errors.New("could not check for instances using it: no regions to check")
 	}
-	var ids []string
-	for _, region := range d.o.Regions {
+	users := func(region string) ([]string, error) {
 		api, err := d.c.EC2(region)
 		if err != nil {
 			return nil, fmt.Errorf("could not check %s for instances using it: %w", region, err)
@@ -161,9 +168,35 @@ func (d *deleter) profileUsers(ctx context.Context, profileARN string) ([]string
 		if err != nil {
 			return nil, fmt.Errorf("could not check %s for instances using it: %w", region, err)
 		}
+		ids := make([]string, 0, len(ins))
 		for _, i := range ins {
 			ids = append(ids, i.ID)
 		}
+		return ids, nil
+	}
+	byRegion := make([][]string, len(d.o.Regions))
+	errs := make([]error, len(d.o.Regions))
+	if d.o.ConcurrentRegions {
+		var wg sync.WaitGroup
+		for i, region := range d.o.Regions {
+			wg.Go(func() { byRegion[i], errs[i] = users(region) })
+		}
+		wg.Wait()
+	} else {
+		for i, region := range d.o.Regions {
+			if byRegion[i], errs[i] = users(region); errs[i] != nil {
+				break
+			}
+		}
+	}
+	var ids []string
+	for i := range d.o.Regions {
+		// The first region, in order, that could not be read decides the
+		// error, whichever finished first.
+		if errs[i] != nil {
+			return nil, errs[i]
+		}
+		ids = append(ids, byRegion[i]...)
 	}
 	return ids, nil
 }
