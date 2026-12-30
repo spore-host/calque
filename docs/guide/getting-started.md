@@ -35,6 +35,23 @@ Two different things need permissions, and they're easy to conflate:
    `iam:ListRolePolicies` best-effort, to migrate the pre-calque#226 shared
    policy and to explain a full role.
 
+   **spawn's permissions boundary.** calque sets up its roles with spawn's
+   library, which caps every role it creates or reuses with the
+   customer-managed policy `spore-host/spawn-instance-boundary`: IAM writes,
+   assuming a role through STS and `organizations:*`/`account:*` are outside
+   what the role can do, whatever is granted on it. calque's instance roles
+   need none of those. The boundary must exist in the account first. An
+   administrator creates it once with `spawn setup-account`, or the first run
+   whose credentials may `iam:CreatePolicy` creates it. Otherwise a run that
+   creates or reuses a calque role stops, before writing anything to it, with
+   spawn's error naming `spawn setup-account`. The role setup also reads the
+   boundary (`iam:GetPolicy`), moves a role an older calque made onto it
+   (`iam:PutRolePermissionsBoundary`), and attaches spawn's shared spored
+   policy (`/spore-host/spored-baseline-policy-v<N>`, with
+   `iam:ListAttachedRolePolicies`, `iam:GetPolicyVersion` and
+   `iam:CreatePolicy`), or writes the same grants inline when that is
+   refused.
+
    **Tagging (calque#227).** calque tags everything it creates (see the
    next section), which needs: `iam:TagRole` and `iam:TagInstanceProfile`
    (tagging the role and profile at create, and bringing an existing one's
@@ -46,6 +63,20 @@ Two different things need permissions, and they're easy to conflate:
    never fails a run: calque creates or writes the resource untagged and
    prints a `[tags] WARNING` naming the permission. An untagged resource
    works, but calque's cleanup will not recognise it as calque's.
+
+   **Removing spawn's old ownership tags (calque#264).** spawn releases
+   before v0.186.0 tagged every role and profile spawn's library created,
+   calque's included, `spawn:managed=true` and `spawn:created-by` (with
+   `spawn:created-at` and `spawn:created`), so a calque role made then is
+   claimed by spawn as well as calque (spore-host/libs#87). When calque
+   reuses one of its roles or profiles that is tagged
+   `spore-host:managed-by=calque`, it removes exactly those spawn keys. That
+   needs `iam:UntagRole` on `arn:aws:iam::ACCOUNT:role/calque-*` and
+   `iam:UntagInstanceProfile` on
+   `arn:aws:iam::ACCOUNT:instance-profile/calque-*`. A role or profile tagged
+   for another tool, or with no `spore-host:managed-by`, is left as it is.
+   Without the permissions the run goes on and prints a `[tags] WARNING`
+   naming them; the role works, and calque's cleanup still recognises it.
 
    **Footprint and teardown (calque#228).** `calque footprint` only reads:
    `iam:ListRoles`, `iam:GetRole`, `iam:ListRolePolicies`,
@@ -135,7 +166,9 @@ Two different things need permissions, and they're easy to conflate:
    automatically per script, not something you configure. Additionally,
    `AmazonSSMManagedInstanceCore` is attached automatically (needed so
    spawn's own acquisition/liveness machinery can reach the instance) —
-   this is spawn's convention, not something calque adds on top.
+   this is spawn's convention, not something calque adds on top. So are
+   spawn's shared spored policy and its permissions boundary
+   (`spore-host/spawn-instance-boundary`, above), which caps the role.
 
 ### What does calque actually create in my AWS account?
 

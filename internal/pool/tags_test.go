@@ -172,15 +172,28 @@ var t0Pool = time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
 func iamConfig(t *testing.T, f *awstest.IAM) (awssdk.Config, *tagtest.Detector) {
 	t.Helper()
 	cfg := awstest.Config(awstest.Services{"IAM": f.Handle, "STS": awstest.STS(testAccount)})
-	d := tagtest.New(t, tags.ToolCalque)
+	d := tagtest.New(t, tags.ToolCalque, awstest.SpawnCreatesPolicies)
 	d.Install(&cfg)
+	t.Cleanup(func() {
+		for arn, tg := range f.ManagedPolicyTags() {
+			if !tags.IsManagedBy(tg, tags.ToolSpawn) || tags.IsService(tg) {
+				t.Errorf("managed policy %s tags = %v, want spawn's (and not role=service)", arn, tg)
+			}
+		}
+	})
 	return cfg, d
 }
 
+// spawnLegacyKeys are spawn's legacy ownership keys, which spawn's library
+// stamped on every role and profile it created before spawn v0.186.0
+// (spawn#1806).
+var spawnLegacyKeys = []string{"spawn:managed", "spawn:created-by", "spawn:created-at", "spawn:created"}
+
 // TestEnsureWorkerProfile_SpawnCreatesTheRoleTagged drives the real spawn
-// v0.131.0 CreateOrGetInstanceProfile: its CreateRole and
+// v0.186.0 CreateOrGetInstanceProfile: its CreateRole and
 // CreateInstanceProfile must carry managed-by=calque (tagtest fails the test
-// otherwise), and the role ends up with both calque's and spawn's tags.
+// otherwise), and since spawn#1806 the role and profile carry none of
+// spawn's spawn:* ownership keys (calque#264).
 func TestEnsureWorkerProfile_SpawnCreatesTheRoleTagged(t *testing.T) {
 	f := awstest.NewIAM()
 	cfg, d := iamConfig(t, f)
@@ -198,8 +211,13 @@ func TestEnsureWorkerProfile_SpawnCreatesTheRoleTagged(t *testing.T) {
 		t.Errorf("tagged creates = %v, want CreateRole and CreateInstanceProfile", created)
 	}
 	for _, got := range []map[string]string{f.RoleTags(PoolWorkerRoleName), f.ProfileTags(PoolWorkerRoleName)} {
-		if !tags.IsManagedBy(got, tags.ToolCalque) || got[tags.Scope] != calquetags.ScopePoolWorkers || got["spawn:managed"] != "true" {
-			t.Errorf("tags = %v, want calque's set (scope %s) beside spawn's", got, calquetags.ScopePoolWorkers)
+		if !tags.IsManagedBy(got, tags.ToolCalque) || got[tags.Scope] != calquetags.ScopePoolWorkers {
+			t.Errorf("tags = %v, want calque's set (scope %s)", got, calquetags.ScopePoolWorkers)
+		}
+		for _, k := range append([]string{tags.Role}, spawnLegacyKeys...) {
+			if _, ok := got[k]; ok {
+				t.Errorf("tags = %v: carries %s", got, k)
+			}
 		}
 	}
 }
@@ -218,6 +236,33 @@ func TestEnsureWorkerProfile_TagsAnOlderRole(t *testing.T) {
 	for _, got := range []map[string]string{f.RoleTags(FleetWorkerRoleName), f.ProfileTags(FleetWorkerRoleName)} {
 		if !tags.IsManagedBy(got, tags.ToolCalque) || got[tags.Scope] != calquetags.ScopeFleetWorkers {
 			t.Errorf("tags = %v, want calque's set (scope %s)", got, calquetags.ScopeFleetWorkers)
+		}
+	}
+}
+
+// TestEnsureWorkerProfile_RemovesSpawnsLegacyTags (calque#264,
+// spore-host/libs#87 step 2): the shared pool worker role and profile, made
+// before spawn#1806, carry spawn's ownership keys beside managed-by=calque.
+// Provisioning removes exactly those keys and keeps the rest.
+func TestEnsureWorkerProfile_RemovesSpawnsLegacyTags(t *testing.T) {
+	f := awstest.NewIAM()
+	seeded := WorkerRoleTags(PoolWorkerRoleName, t0Pool)
+	seeded["spawn:managed"], seeded["spawn:created-by"] = "true", "spawn"
+	seeded["spawn:created-at"], seeded["spawn:created"] = "2026-11-01T10:00:00Z", "2026-11-01T10:00:00Z"
+	f.SeedRole(PoolWorkerRoleName, seeded)
+	cfg, _ := iamConfig(t, f)
+	g := poolWorkerGrant(testAccount, poolCfg("llama"))
+	if _, err := ensureWorkerProfile(context.Background(), spawnaws.NewClientFromConfig(cfg), iam.NewFromConfig(cfg), g); err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range []map[string]string{f.RoleTags(PoolWorkerRoleName), f.ProfileTags(PoolWorkerRoleName)} {
+		for _, k := range spawnLegacyKeys {
+			if _, ok := got[k]; ok {
+				t.Errorf("tags = %v: still carries %s", got, k)
+			}
+		}
+		if !tags.IsManagedBy(got, tags.ToolCalque) || got[tags.Scope] != calquetags.ScopePoolWorkers || got[tags.Created] != seeded[tags.Created] {
+			t.Errorf("tags = %v, want calque's set kept as it was", got)
 		}
 	}
 }

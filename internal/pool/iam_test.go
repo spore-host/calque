@@ -76,6 +76,24 @@ func (f *fakeIAM) TagInstanceProfile(_ context.Context, in *iam.TagInstanceProfi
 	return &iam.TagInstanceProfileOutput{}, nil
 }
 
+func (f *fakeIAM) UntagRole(_ context.Context, in *iam.UntagRoleInput, _ ...func(*iam.Options)) (*iam.UntagRoleOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, k := range in.TagKeys {
+		delete(f.roleTags[awssdk.ToString(in.RoleName)], k)
+	}
+	return &iam.UntagRoleOutput{}, nil
+}
+
+func (f *fakeIAM) UntagInstanceProfile(_ context.Context, in *iam.UntagInstanceProfileInput, _ ...func(*iam.Options)) (*iam.UntagInstanceProfileOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, k := range in.TagKeys {
+		delete(f.profileTags[awssdk.ToString(in.InstanceProfileName)], k)
+	}
+	return &iam.UntagInstanceProfileOutput{}, nil
+}
+
 func iamTagList(m map[string]string) []iamtypes.Tag {
 	var out []iamtypes.Tag
 	for k, v := range m {

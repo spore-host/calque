@@ -108,7 +108,9 @@ func RealRunPolicy(account, region, bucket string, extraBuckets []string) string
 // with scope bucket:<bucket> (RealRunRoleTags). spawn applies IAMRoleConfig.Tags
 // only when it CREATES the role, so a role an older calque made is brought up
 // to date afterwards, on every call (calquetags.EnsureRoleTags); a failure to
-// tag is a warning, not a failed run.
+// tag is a warning, not a failed run. The same call removes the spawn:*
+// ownership keys spawn before v0.186.0 stamped on the role and profile
+// (calque#264).
 //
 // calque#252: it first marks calque's lifecycle lease with the client's
 // config (lifecyclemark.Mark), and creates nothing while a teardown is
@@ -127,7 +129,8 @@ func RealRunInstanceProfile(ctx context.Context, client *spawnaws.Client, region
 		RoleName:         role,
 		TrustServices:    []string{"ec2"},
 		InlinePolicyJSON: RealRunPolicy(account, region, bucket, extraBuckets),
-		// A fresh map: spawn adds its own spawn:* keys to the one it is given.
+		// A fresh map, as before spawn#1806 spawn added its spawn:* keys to
+		// the one it was given.
 		Tags: RealRunRoleTags(bucket, now),
 	})
 	if err != nil {
