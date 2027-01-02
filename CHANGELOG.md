@@ -24,6 +24,18 @@ per [semver.org](https://semver.org/#spec-item-4).
   `calque teardown` or the backstop. Every other caller of `CanDelete`
   still reads a queue as one it cannot probe. `SPORE_LASTMILE` still
   defaults to `report` (#271).
+- **`calquefootprint` reads regions at once, up to a bound** (#290).
+  `Options.ConcurrentRegions` is how many of `Collect`'s reads (IAM, each
+  region, the buckets) `Collect` and `Inventory` make at once. 0 or 1 keeps
+  them one after another. The footprint is the same either way, row for row
+  and warning for warning, because each read fills its own part and the parts
+  are merged in region order. `ResumeInventory` was unbounded and now reads
+  at most `ConcurrentRegions` at once, or `DefaultConcurrentRegions` (8)
+  when that is 0. **Breaking:** `DeleterOptions.ConcurrentRegions` is now an
+  `int` bound instead of a `bool`. calque's last mile sets it, and its
+  footprint's bound, to `DefaultConcurrentRegions`. The spawn reaper can now
+  call `Inventory` instead of reassembling `Collect` itself
+  (spore-host/spawn#1839).
 
 ## [0.13.0] - 2026-12-30
 

@@ -410,29 +410,33 @@ func TestResumeInventoryReadsRegionsAtOnce(t *testing.T) {
 	}
 }
 
-// With ConcurrentRegions, the re-check of a role reads every region's
-// instances at once, and finds the same instance using it.
+// With ConcurrentRegions, the re-check of a role reads the regions'
+// instances at once, at most that many at a time, and finds the same
+// instance using it.
 func TestConcurrentRegionsRecheck(t *testing.T) {
-	for _, concurrent := range []bool{true, false} {
+	for _, tc := range []struct {
+		n      int
+		atOnce bool
+	}{{4, true}, {8, true}, {0, false}, {1, false}, {3, false}} {
 		a := awstest.NewAccount(acct, fourRegions...)
 		a.AddRole(realRun, calqueTags("bucket:b"), old, nil)
 		a.AddInstance("eu-west-1", "i-0far", "running", nil, a.ProfileARN(realRun))
 		wait := 5 * time.Second
-		if !concurrent {
+		if !tc.atOnce {
 			wait = 50 * time.Millisecond
 		}
 		a.Hook = newBarrier("DescribeInstances", len(fourRegions), wait).hook
-		d := NewDeleter(ClientsFromConfig(a.Config()), DeleterOptions{Regions: fourRegions, Now: func() time.Time { return now }, ConcurrentRegions: concurrent})
+		d := NewDeleter(ClientsFromConfig(a.Config()), DeleterOptions{Regions: fourRegions, Now: func() time.Time { return now }, ConcurrentRegions: tc.n})
 		_, err := d.Describe(context.Background(), footprint.Resource{Type: TypeRole, Name: realRun, ARN: "arn:aws:iam::" + acct + ":role/" + realRun, Region: RegionGlobal})
 		switch {
-		case concurrent && !errors.Is(err, ErrActive):
-			t.Errorf("concurrent re-check = %v, want in use by i-0far", err)
-		case concurrent && !strings.Contains(err.Error(), "i-0far"):
-			t.Errorf("concurrent re-check %v does not name i-0far", err)
-		case !concurrent && (err == nil || errors.Is(err, ErrActive)):
-			// One region after the other: the barrier is never met, so
-			// the first region's read fails, and the re-check cannot tell.
-			t.Errorf("sequential re-check = %v, want the barrier's failure", err)
+		case tc.atOnce && !errors.Is(err, ErrActive):
+			t.Errorf("ConcurrentRegions=%d: re-check = %v, want in use by i-0far", tc.n, err)
+		case tc.atOnce && !strings.Contains(err.Error(), "i-0far"):
+			t.Errorf("ConcurrentRegions=%d: re-check %v does not name i-0far", tc.n, err)
+		case !tc.atOnce && (err == nil || errors.Is(err, ErrActive)):
+			// Fewer than four at a time: the barrier is not met in time,
+			// so a region's read fails, and the re-check cannot tell.
+			t.Errorf("ConcurrentRegions=%d: re-check = %v, want the barrier's failure", tc.n, err)
 		}
 	}
 }
