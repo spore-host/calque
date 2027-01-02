@@ -517,9 +517,10 @@ func (p *lastMilePlanner) setup(ctx context.Context) error {
 		p.regions, p.regionsErr = calquefootprint.EnabledRegions(ctx, ec2.NewFromConfig(p.cfg))
 		// NewAccountDeleter: no S3 call is reachable from it, and the
 		// footprint has no S3 rows. ConcurrentRegions: a role's re-check
-		// reads every region's instances at once.
+		// reads the regions' instances at once, as many at a time as the
+		// footprint's reads.
 		p.deleter = calquefootprint.NewAccountDeleter(p.clients, calquefootprint.DeleterOptions{
-			Regions: p.regions, Now: p.now, ConcurrentRegions: true,
+			Regions: p.regions, Now: p.now, ConcurrentRegions: calquefootprint.DefaultConcurrentRegions,
 		})
 	})
 	return p.regionsErr
@@ -543,6 +544,7 @@ func (p *lastMilePlanner) footprint(ctx context.Context) (*footprint.Report, err
 	}
 	fp, err := calquefootprint.ResumeInventory(ctx, p.clients, calquefootprint.Options{
 		Account: p.account, Regions: p.regions, AllRegions: true,
+		ConcurrentRegions: calquefootprint.DefaultConcurrentRegions,
 	}, p.clock())
 	if err != nil {
 		return nil, timeLimited(ctx, err)

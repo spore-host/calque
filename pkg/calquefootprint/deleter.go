@@ -52,13 +52,15 @@ type DeleterOptions struct {
 	Now func() time.Time
 	// Grace is how new a resource may be and still be deleted; Grace if 0.
 	Grace time.Duration
-	// ConcurrentRegions makes the re-check of a role or instance profile
-	// read every region's instances at once instead of one region after
-	// the other: the same calls, so the same answer, in the time of the
-	// slowest region rather than the sum of them. Clients.EC2 must then be
-	// safe for concurrent use, as ClientsFromConfig's is. calque's last mile
-	// sets it (calque#271): its re-checks have seconds, not minutes.
-	ConcurrentRegions bool
+	// ConcurrentRegions is how many regions the re-check of a role or
+	// instance profile reads at once for instances using it; 0 or 1 reads
+	// them one after the other. The calls are the same, so the answer is
+	// too, in the time of the slowest regions rather than the sum of them.
+	// Clients.EC2 must be safe for concurrent use when it is more than 1,
+	// as ClientsFromConfig's is. calque's last mile sets it to
+	// DefaultConcurrentRegions (calque#271, calque#290): its re-checks have
+	// seconds, not minutes.
+	ConcurrentRegions int
 }
 
 // NewDeleter returns calque's footprint.Deleter, one per resource type:
@@ -176,10 +178,15 @@ func (d *deleter) profileUsers(ctx context.Context, profileARN string) ([]string
 	}
 	byRegion := make([][]string, len(d.o.Regions))
 	errs := make([]error, len(d.o.Regions))
-	if d.o.ConcurrentRegions {
+	if n := d.o.ConcurrentRegions; n > 1 {
+		sem := make(chan struct{}, n)
 		var wg sync.WaitGroup
 		for i, region := range d.o.Regions {
-			wg.Go(func() { byRegion[i], errs[i] = users(region) })
+			sem <- struct{}{}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				byRegion[i], errs[i] = users(region)
+			})
 		}
 		wg.Wait()
 	} else {

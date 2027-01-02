@@ -111,7 +111,26 @@ type Options struct {
 	// MaxObjects caps the objects listed per bucket (one GetObjectTagging
 	// each); 0 means 10000. Past it, a warning says the bucket was cut short.
 	MaxObjects int
+	// ConcurrentRegions is how many of Collect's reads are made at once
+	// (calque#290). Its reads are IAM (calque's roles and instance
+	// profiles), each region's listings, and the buckets, each in its own
+	// slot. 0 or 1 makes them one after another, as before. Clients must
+	// be safe for concurrent use when it is more than 1, as
+	// ClientsFromConfig's are. The Snapshot is the same either way. Each
+	// read fills a Snapshot of its own, and they are merged in the order
+	// one read after another would fill one, so a footprint is the same,
+	// row for row and warning for warning. Only the time differs: the
+	// slowest reads, not the sum of them. ResumeInventory, whose reads are
+	// made at once, takes 0 as DefaultConcurrentRegions.
+	ConcurrentRegions int
 }
+
+// DefaultConcurrentRegions is the bound calque's last mile reads under, and
+// ResumeInventory's when Options.ConcurrentRegions is 0: an account with 17
+// enabled regions is read in three rounds. It is a bound, not every region at
+// once, so a caller with little memory (spawn's reaper, a 256 MB Lambda) does
+// not hold every region's listings in flight.
+const DefaultConcurrentRegions = 8
 
 // Collect reads calque's resources in an account into a Snapshot. A listing
 // that fails is recorded in Snapshot.Incomplete and as a warning, not
@@ -127,23 +146,91 @@ func Collect(ctx context.Context, c Clients, o Options) (*Snapshot, error) {
 	if len(o.Buckets) > 0 && c.S3 == nil {
 		return nil, errors.New("calquefootprint: Clients.S3 is required when Options.Buckets is set")
 	}
-	s := &Snapshot{Account: o.Account, Partition: o.Partition, Regions: append([]string(nil), o.Regions...), AllRegions: o.AllRegions, Incomplete: map[string]bool{}}
-	fail := func(key string, err error) {
-		s.Incomplete[key] = true
-		s.Warnings = append(s.Warnings, fmt.Sprintf("%s: %v", key, err))
-	}
-	if err := collectIAM(ctx, c.IAM, s); err != nil {
-		fail("iam", err)
-	}
+	reads := []collectRead{iamRead(ctx, c.IAM)}
 	for _, region := range o.Regions {
-		collectRegion(ctx, c, region, s, fail)
+		reads = append(reads, func(p *Snapshot, fail func(string, error)) { collectRegion(ctx, c, region, p, fail) })
 	}
-	for _, b := range o.Buckets {
-		if err := collectBucket(ctx, c, b, o.MaxObjects, s); err != nil {
-			fail("s3:"+b, err)
+	if len(o.Buckets) > 0 {
+		reads = append(reads, func(p *Snapshot, fail func(string, error)) {
+			for _, b := range o.Buckets {
+				if err := collectBucket(ctx, c, b, o.MaxObjects, p); err != nil {
+					fail("s3:"+b, err)
+				}
+			}
+		})
+	}
+	return collectParts(o, reads, o.ConcurrentRegions), nil
+}
+
+// iamRead is Collect's read of calque's roles and instance profiles.
+func iamRead(ctx context.Context, api IAMAPI) collectRead {
+	return func(p *Snapshot, fail func(string, error)) {
+		if err := collectIAM(ctx, api, p); err != nil {
+			fail("iam", err)
 		}
 	}
-	return s, nil
+}
+
+// A collectRead is one of Collect's reads: it fills p, which is its own,
+// and records a listing that failed with fail, which writes only p.
+type collectRead func(p *Snapshot, fail func(key string, err error))
+
+// collectParts makes reads, at most n at once (one after another when n is
+// 0 or 1), each into a Snapshot of its own, and merges them, in reads'
+// order, into the Snapshot o describes: the one the same reads would fill
+// one after another. A read writes only its own part, and the parts are read
+// only after every read has returned.
+func collectParts(o Options, reads []collectRead, n int) *Snapshot {
+	parts := make([]*Snapshot, len(reads))
+	read := func(i int) {
+		p := &Snapshot{Incomplete: map[string]bool{}}
+		reads[i](p, func(key string, err error) {
+			p.Incomplete[key] = true
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s: %v", key, err))
+		})
+		parts[i] = p
+	}
+	if n <= 1 {
+		for i := range reads {
+			read(i)
+		}
+	} else {
+		sem := make(chan struct{}, n)
+		var wg sync.WaitGroup
+		for i := range reads {
+			sem <- struct{}{}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				read(i)
+			})
+		}
+		wg.Wait()
+	}
+	s := &Snapshot{Account: o.Account, Partition: o.Partition, Regions: append([]string(nil), o.Regions...), AllRegions: o.AllRegions, Incomplete: map[string]bool{}}
+	for _, p := range parts {
+		s.merge(p)
+	}
+	return s
+}
+
+// merge appends what p listed to s, as one read after another appends each
+// listing to one Snapshot. TestMergeCarriesEverySnapshotField holds it to
+// every field Snapshot has.
+func (s *Snapshot) merge(p *Snapshot) {
+	s.Roles = append(s.Roles, p.Roles...)
+	s.Profiles = append(s.Profiles, p.Profiles...)
+	s.Queues = append(s.Queues, p.Queues...)
+	s.SecurityGroups = append(s.SecurityGroups, p.SecurityGroups...)
+	s.Images = append(s.Images, p.Images...)
+	s.Snapshots = append(s.Snapshots, p.Snapshots...)
+	s.Instances = append(s.Instances, p.Instances...)
+	s.Objects = append(s.Objects, p.Objects...)
+	for k, v := range p.Incomplete {
+		if v {
+			s.Incomplete[k] = true
+		}
+	}
+	s.Warnings = append(s.Warnings, p.Warnings...)
 }
 
 // Inventory is Collect then Classify, as of now, with the default grace.
@@ -163,9 +250,10 @@ func Inventory(ctx context.Context, c Clients, o Options, now time.Time) (*Footp
 // It reads IAM in full (calque's roles, their inline and managed policies,
 // and calque's instance profiles), and in each of o.Regions the queues,
 // calque's live instances and calque-nfs-sg with its network interfaces:
-// Collect's reads, made at once (IAM and each region in its own goroutine,
-// so Clients must be safe for concurrent use, as ClientsFromConfig's are),
-// and merged in Collect's order, so it classes every row it reports as
+// Collect's reads, made at once (IAM and each region in its own slot, at
+// most Options.ConcurrentRegions at a time, or DefaultConcurrentRegions when
+// that is 0, so Clients must be safe for concurrent use, as
+// ClientsFromConfig's are), and merged in Collect's order, so it classes every row it reports as
 // Inventory would. It leaves out what no teardown deletes and nothing it
 // deletes depends on: baked AMIs and their snapshots (user data, kept), and
 // S3 objects (o.Buckets must be empty: the last mile, like spawn's reaper,
@@ -187,41 +275,15 @@ func ResumeInventory(ctx context.Context, c Clients, o Options, now time.Time) (
 	if len(o.Buckets) > 0 {
 		return nil, errors.New("calquefootprint: ResumeInventory reads no buckets")
 	}
-	// parts[0] is IAM's, parts[i+1] region i's: each written by one
-	// goroutine only.
-	parts := make([]*Snapshot, len(o.Regions)+1)
-	for i := range parts {
-		parts[i] = &Snapshot{Incomplete: map[string]bool{}}
+	reads := []collectRead{iamRead(ctx, c.IAM)}
+	for _, region := range o.Regions {
+		reads = append(reads, func(p *Snapshot, fail func(string, error)) { collectRegionResidue(ctx, c, region, p, fail) })
 	}
-	failer := func(p *Snapshot) func(string, error) {
-		return func(key string, err error) {
-			p.Incomplete[key] = true
-			p.Warnings = append(p.Warnings, fmt.Sprintf("%s: %v", key, err))
-		}
+	n := o.ConcurrentRegions
+	if n == 0 {
+		n = DefaultConcurrentRegions
 	}
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		if err := collectIAM(ctx, c.IAM, parts[0]); err != nil {
-			failer(parts[0])("iam", err)
-		}
-	})
-	for i, region := range o.Regions {
-		p := parts[i+1]
-		wg.Go(func() { collectRegionResidue(ctx, c, region, p, failer(p)) })
-	}
-	wg.Wait()
-	s := &Snapshot{Account: o.Account, Partition: o.Partition, Regions: append([]string(nil), o.Regions...), AllRegions: o.AllRegions, Incomplete: map[string]bool{}}
-	for _, p := range parts {
-		s.Roles = append(s.Roles, p.Roles...)
-		s.Profiles = append(s.Profiles, p.Profiles...)
-		s.Queues = append(s.Queues, p.Queues...)
-		s.Instances = append(s.Instances, p.Instances...)
-		s.SecurityGroups = append(s.SecurityGroups, p.SecurityGroups...)
-		s.Warnings = append(s.Warnings, p.Warnings...)
-		for k := range p.Incomplete {
-			s.Incomplete[k] = true
-		}
-	}
+	s := collectParts(o, reads, n)
 	return classify(s, now, Grace, true), nil
 }
 

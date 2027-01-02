@@ -49,10 +49,14 @@
 //	regions, err := calquefootprint.EnabledRegions(ctx, ec2.NewFromConfig(cfg))
 //	fp, err := calquefootprint.Inventory(ctx, clients, calquefootprint.Options{
 //		Account: account, Regions: regions, AllRegions: true,
+//		ConcurrentRegions: calquefootprint.DefaultConcurrentRegions,
 //	}, time.Now())
 //	// fp.Report is a footprint.Report: log it (report mode), or judge
 //	// calque idle when no resource is active:
 //	idle, why := fp.Idle()
+//
+// ConcurrentRegions reads IAM and each region at once, at most that many at a
+// time, into the footprint one region after another would make (calque#290).
 //
 // Pass AllRegions only with every enabled region: an IAM role is judged
 // unused only if no instance in any region uses it. The reaper has no
