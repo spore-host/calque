@@ -9,6 +9,8 @@ per [semver.org](https://semver.org/#spec-item-4).
 
 ## [Unreleased]
 
+## [0.14.0] - 2027-01-02
+
 ### Changed
 
 - **The last mile also finishes a teardown that left a queue** (libs#121,
